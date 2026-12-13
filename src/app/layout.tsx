@@ -1,20 +1,22 @@
 import type { Metadata, Viewport } from 'next'
-import { Inter, DM_Sans } from 'next/font/google'
+import localFont from 'next/font/local'
 import { ClientProviders } from '@/components/providers/ClientProviders'
 import { rootMetadata } from '@/lib/site-metadata'
 import './globals.css'
 
-const inter = Inter({
-  subsets: ['latin'],
-  weight: ['400', '500', '600', '700'],
+// Polices hébergées dans le projet (sous-ensemble latin, fichiers variables 400–700 issus de Google
+// Fonts) : le build ne dépend plus d'un téléchargement chez Google, qui faisait échouer Vercel.
+const inter = localFont({
+  src: './fonts/Inter-latin-var.woff2',
+  weight: '400 700',
   variable: '--font-sans',
   display: 'swap',
 })
 
 // Police du nouveau design client — appliquée uniquement dans l'espace client (.client-theme).
-const dmSans = DM_Sans({
-  subsets: ['latin'],
-  weight: ['400', '500', '600', '700'],
+const dmSans = localFont({
+  src: './fonts/DMSans-latin-var.woff2',
+  weight: '400 700',
   variable: '--font-dm-sans',
   display: 'swap',
 })
