@@ -91,6 +91,8 @@ export interface Location {
   allowMultipleBookings: boolean
   maxSimultaneous: number
   allowCoachTraining?: boolean
+  // Coachs pouvant choisir ce lieu (vide/absent = tous) — même logique que Service.assignedCoachIds
+  assignedCoachIds?: string[]
   order?: number
   createdAt: Timestamp
   updatedAt: Timestamp

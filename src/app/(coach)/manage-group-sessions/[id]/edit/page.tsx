@@ -159,7 +159,13 @@ export default function EditGroupSessionPage() {
     if (isAdmin) return true
     return user?.id ? s.assignedCoachIds.includes(user.id) : false
   }), [allServices, isAdmin, user?.id])
-  const locations = useMemo(() => allLocations.filter(l => l.active !== false), [allLocations])
+  // Le lieu déjà choisi reste proposé même s'il n'est plus autorisé pour ce coach
+  const locations = useMemo(() => allLocations.filter(l => {
+    if (l.active === false) return false
+    if (!l.assignedCoachIds || l.assignedCoachIds.length === 0) return true
+    if (isAdmin || l.id === locationId) return true
+    return user?.id ? l.assignedCoachIds.includes(user.id) : false
+  }), [allLocations, isAdmin, user?.id, locationId])
   const coaches = useMemo(() => allCoaches.filter(c => c.active !== false), [allCoaches])
 
   useEffect(() => {

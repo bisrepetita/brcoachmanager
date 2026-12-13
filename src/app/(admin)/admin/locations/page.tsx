@@ -1,7 +1,7 @@
 'use client'
 
 import { useState, useEffect } from 'react'
-import { writeBatch, doc, deleteField } from 'firebase/firestore'
+import { writeBatch, doc, deleteField, where } from 'firebase/firestore'
 import { useCollection } from '@/lib/hooks/useCollection'
 import { createDoc, updateDocById, deleteDocById } from '@/lib/services/crud.service'
 import { db } from '@/lib/firebase/firestore'
@@ -22,9 +22,9 @@ import {
   SortableContext, useSortable, verticalListSortingStrategy, arrayMove,
 } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
-import type { Location, Building } from '@/types'
+import type { Location, Building, User } from '@/types'
 
-function SortableRow({ loc, buildingName, onEdit, onDelete }: { loc: Location; buildingName?: string; onEdit: () => void; onDelete: () => void }) {
+function SortableRow({ loc, buildingName, coaches, onEdit, onDelete }: { loc: Location; buildingName?: string; coaches: User[]; onEdit: () => void; onDelete: () => void }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: loc.id })
   return (
     <div
@@ -49,6 +49,11 @@ function SortableRow({ loc, buildingName, onEdit, onDelete }: { loc: Location; b
             : 'Réservation unique'}
           {loc.allowCoachTraining ? ' · Entraînement coach' : ''}
         </p>
+        <p className="text-[12px] text-[var(--color-text-tertiary)] truncate">
+          {!loc.assignedCoachIds || loc.assignedCoachIds.length === 0
+            ? 'Tous les coachs'
+            : loc.assignedCoachIds.map(id => coaches.find(c => c.id === id)?.firstName ?? '').filter(Boolean).join(', ')}
+        </p>
       </div>
       <div className="flex gap-1 shrink-0">
         <button onClick={onEdit} className="p-2 rounded-[var(--radius-md)] hover:bg-[var(--color-surface-elevated)]">
@@ -66,6 +71,7 @@ export default function LocationsPage() {
   const router = useRouter()
   const { data: raw, loading } = useCollection<Location>('locations', [])
   const { data: buildings } = useCollection<Building>('buildings', [])
+  const { data: coaches } = useCollection<User>('users', [where('roles', 'array-contains', 'coach')])
   const buildingMap = new Map(buildings.map(b => [b.id, b.name]))
   const [ordered, setOrdered] = useState<Location[]>([])
 
@@ -109,12 +115,13 @@ export default function LocationsPage() {
   const [unlimited, setUnlimited] = useState(false)
   const [maxSimultaneous, setMaxSimultaneous] = useState('')
   const [allowCoachTraining, setAllowCoachTraining] = useState(false)
+  const [assignedCoachIds, setAssignedCoachIds] = useState<string[]>([])
   const [error, setError] = useState<string | null>(null)
 
   function openCreate() {
     setEditing(null); setName(''); setAddress(''); setNotes(''); setBuildingId('')
     setAllowMultiple(false); setUnlimited(false); setMaxSimultaneous('')
-    setAllowCoachTraining(false); setError(null); setSheet('create')
+    setAllowCoachTraining(false); setAssignedCoachIds([]); setError(null); setSheet('create')
   }
   function openEdit(l: Location) {
     setEditing(l); setName(l.name); setAddress(l.address ?? ''); setNotes(l.notes ?? '')
@@ -123,7 +130,13 @@ export default function LocationsPage() {
     setUnlimited((l.maxSimultaneous ?? 1) === 0)
     setMaxSimultaneous((l.maxSimultaneous && l.maxSimultaneous > 0) ? String(l.maxSimultaneous) : '')
     setAllowCoachTraining(l.allowCoachTraining ?? false)
+    setAssignedCoachIds(l.assignedCoachIds ?? [])
     setError(null); setSheet('edit')
+  }
+  function toggleCoach(coachId: string) {
+    setAssignedCoachIds(prev =>
+      prev.includes(coachId) ? prev.filter(id => id !== coachId) : [...prev, coachId]
+    )
   }
   function close() { setSheet(null); setEditing(null) }
 
@@ -134,7 +147,7 @@ export default function LocationsPage() {
     const data = {
       name: name.trim(), address, notes,
       ...(buildingId ? { buildingId } : (sheet === 'edit' ? { buildingId: deleteField() } : {})),
-      allowMultipleBookings: allowMultiple, maxSimultaneous: max, allowCoachTraining,
+      allowMultipleBookings: allowMultiple, maxSimultaneous: max, allowCoachTraining, assignedCoachIds,
     }
     try {
       if (sheet === 'create') await createDoc('locations', data)
@@ -165,7 +178,7 @@ export default function LocationsPage() {
           <SortableContext items={ordered.map(l => l.id)} strategy={verticalListSortingStrategy}>
             <div className="p-4 space-y-2">
               {ordered.map(l => (
-                <SortableRow key={l.id} loc={l} buildingName={l.buildingId ? buildingMap.get(l.buildingId) : undefined} onEdit={() => openEdit(l)} onDelete={() => setConfirmDelete(l.id)} />
+                <SortableRow key={l.id} loc={l} coaches={coaches} buildingName={l.buildingId ? buildingMap.get(l.buildingId) : undefined} onEdit={() => openEdit(l)} onDelete={() => setConfirmDelete(l.id)} />
               ))}
             </div>
           </SortableContext>
@@ -276,6 +289,22 @@ export default function LocationsPage() {
                 </div>
               </button>
             </div>
+
+            <FormField label="Coachs autorisés" hint="Laisser vide = tous les coachs peuvent choisir ce lieu">
+              <div className="space-y-1">
+                {coaches.map(c => (
+                  <button key={c.id} type="button" onClick={() => toggleCoach(c.id)}
+                    className="w-full flex items-center gap-3 p-2.5 rounded-[var(--radius-md)] border text-left"
+                    style={{ background: assignedCoachIds.includes(c.id) ? 'var(--color-accent-subtle)' : 'var(--color-surface)', borderColor: assignedCoachIds.includes(c.id) ? 'var(--color-border-strong)' : 'var(--color-border)' }}>
+                    <div className="w-4 h-4 rounded flex items-center justify-center shrink-0"
+                      style={{ background: assignedCoachIds.includes(c.id) ? 'var(--color-accent)' : 'transparent', border: `2px solid ${assignedCoachIds.includes(c.id) ? 'var(--color-accent)' : 'var(--color-border)'}` }}>
+                      {assignedCoachIds.includes(c.id) && <span style={{ color: '#fff', fontSize: 10, fontWeight: 700 }}>✓</span>}
+                    </div>
+                    <span className="text-[13px] text-[var(--color-text-primary)]">{c.firstName} {c.lastName}</span>
+                  </button>
+                ))}
+              </div>
+            </FormField>
 
             {error && <p className="text-[13px] text-[var(--color-danger)]">{error}</p>}
             <Button size="lg" className="w-full" onClick={handleSave} loading={saving}>

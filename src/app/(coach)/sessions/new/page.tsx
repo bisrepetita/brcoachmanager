@@ -219,9 +219,14 @@ function NewSessionForm() {
   [allServices, isAdmin, user?.id])
   const locations = useMemo(() =>
     allLocations
-      .filter(l => l.active !== false)
+      .filter(l => {
+        if (l.active === false) return false
+        if (!l.assignedCoachIds || l.assignedCoachIds.length === 0) return true
+        if (isAdmin) return true
+        return user?.id ? l.assignedCoachIds.includes(user.id) : false
+      })
       .sort((a, b) => (a.order ?? Infinity) - (b.order ?? Infinity) || a.name.localeCompare(b.name)),
-  [allLocations])
+  [allLocations, isAdmin, user?.id])
   const trainingLocations = useMemo(() => locations.filter(l => l.allowCoachTraining), [locations])
   const coaches = useMemo(() => allCoaches.filter(c => c.active !== false), [allCoaches])
 
