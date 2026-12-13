@@ -2,7 +2,8 @@
 
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
-import { CalendarDays, AlertCircle, History, ShoppingBag, Users } from 'lucide-react'
+import { CalendarDays, AlertCircle, History, ShoppingBag, Users, Home } from 'lucide-react'
+import { useAuth } from '@/lib/hooks/useAuth'
 import { useToCloseCount } from '@/lib/hooks/useToCloseCount'
 import { useNotifCount } from '@/components/providers/NotificationProvider'
 
@@ -14,8 +15,15 @@ const NAV_ITEMS = [
   { href: '/clients',  label: 'Clients',    icon: Users },
 ] as const
 
+// Admin : Accueil (tableau de bord) remplace Historique, accessible depuis le menu — 5 onglets max.
+const ADMIN_NAV_ITEMS = [
+  { href: '/dashboard', label: 'Accueil',    icon: Home },
+  ...NAV_ITEMS.filter(i => i.href !== '/history'),
+] as const
+
 export function BottomNav() {
   const pathname = usePathname()
+  const { isAdmin } = useAuth()
   const toCloseCount = useToCloseCount()
   const { pendingCount, markAllRead } = useNotifCount()
 
@@ -28,7 +36,7 @@ export function BottomNav() {
         className="flex items-center"
         style={{ height: 'var(--bottom-nav-height)' }}
       >
-        {NAV_ITEMS.map(({ href, label, icon: Icon }) => {
+        {(isAdmin ? ADMIN_NAV_ITEMS : NAV_ITEMS).map(({ href, label, icon: Icon }) => {
           const isActive = pathname === href || pathname.startsWith(href + '/')
           const showBadge = href === '/to-close' && toCloseCount > 0
           const showNotifBadge = href === '/to-close' && pendingCount > 0

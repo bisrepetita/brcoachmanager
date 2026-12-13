@@ -1,0 +1,384 @@
+'use client'
+
+import { useMemo, useState } from 'react'
+import Link from 'next/link'
+import { format, startOfDay, endOfDay } from 'date-fns'
+import { fr } from 'date-fns/locale'
+import { orderBy, where } from 'firebase/firestore'
+import { Menu, ChevronRight, CalendarDays, CheckCircle2, Wallet, KeyRound } from 'lucide-react'
+import { AuthGuard } from '@/components/providers/AuthGuard'
+import { useBurgerMenu } from '@/components/layout/BurgerMenu'
+import { ClientPage, SectionTitle, EmptyCard } from '@/components/client/ClientPage'
+import { C, card, arrowCircle, DateBox, Pill } from '@/components/client/ClientUI'
+import { useAuth } from '@/lib/hooks/useAuth'
+import { useCollection } from '@/lib/hooks/useCollection'
+import { useSessions } from '@/lib/hooks/useSessions'
+import { useGroupSessions } from '@/lib/hooks/useGroupSessions'
+import { useVisibleClients } from '@/lib/hooks/useVisibleClients'
+import type { Session, GroupSession, User, Client, PaymentStatus } from '@/types'
+
+// Accueil admin : coachings du jour, séances à clôturer, coachings (non indépendants) impayés et
+// location de salle due par les coachs indépendants. Design « Chaleureux monochrome » (.client-theme).
+
+const TO_CLOSE_PREVIEW = 4
+const UNPAID_PREVIEW = 5
+const UNPAID_STATUSES: PaymentStatus[] = ['payment_to_request', 'link_sent']
+
+const chf = (n: number) => `${n.toFixed(2)} CHF`
+
+function clientNames(ids: string[], clientMap: Map<string, Client>): string {
+  return ids
+    .map(id => { const c = clientMap.get(id); return c ? `${c.firstName} ${c.lastName}` : null })
+    .filter(Boolean)
+    .join(', ')
+}
+
+function coachNames(ids: string[], coachMap: Map<string, User>): string {
+  return ids.map(id => coachMap.get(id)?.firstName).filter(Boolean).join(' & ')
+}
+
+// ─── Briques ────────────────────────────────────────────────────────────────
+
+function BurgerButton() {
+  const burger = useBurgerMenu()
+  if (!burger) return null
+  return (
+    <button
+      onClick={burger.open}
+      aria-label="Menu"
+      className="press-effect"
+      style={{ width: 38, height: 38, borderRadius: 9999, border: 'none', background: '#E0E0DF', color: C.ink, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+    >
+      <Menu size={18} />
+    </button>
+  )
+}
+
+function StatTile({ href, icon, value, label, dark }: {
+  href: string
+  icon: React.ReactNode
+  value: string
+  label: string
+  dark?: boolean
+}) {
+  return (
+    <Link
+      href={href as never}
+      className="press-effect"
+      style={{
+        ...card, padding: 14, display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0, textDecoration: 'none',
+        background: dark ? C.charcoal : C.card, color: dark ? '#fff' : C.ink,
+      }}
+    >
+      <span style={{ opacity: dark ? 0.85 : 0.6, display: 'flex' }}>{icon}</span>
+      <span>
+        <span style={{ display: 'block', fontSize: 20, fontWeight: 600, letterSpacing: '-0.02em', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{value}</span>
+        <span style={{ display: 'block', fontSize: 12, opacity: dark ? 0.75 : 1, color: dark ? undefined : C.muted, marginTop: 2 }}>{label}</span>
+      </span>
+    </Link>
+  )
+}
+
+/** Ligne cliquable d'une carte-liste : bloc gauche, texte, élément droit, flèche. */
+function Row({ href, left, title, sub, right, divider }: {
+  href: string
+  left: React.ReactNode
+  title: React.ReactNode
+  sub?: React.ReactNode
+  right?: React.ReactNode
+  divider?: boolean
+}) {
+  return (
+    <Link
+      href={href as never}
+      style={{
+        display: 'flex', alignItems: 'center', gap: 12, padding: '12px 0', color: C.ink, textDecoration: 'none',
+        borderTop: divider ? `1px solid ${C.line}` : undefined,
+      }}
+    >
+      {left}
+      <span style={{ flex: 1, minWidth: 0 }}>
+        <span style={{ display: 'block', fontSize: 15, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{title}</span>
+        {sub && <span style={{ display: 'block', fontSize: 13, color: C.muted, marginTop: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sub}</span>}
+      </span>
+      {right}
+      <span style={{ ...arrowCircle, background: C.bg }}><ChevronRight size={15} /></span>
+    </Link>
+  )
+}
+
+function TimeBox({ start, end }: { start: Date; end: Date }) {
+  return (
+    <span style={{ width: 50, flexShrink: 0, display: 'flex', flexDirection: 'column' }}>
+      <span style={{ fontSize: 15, fontWeight: 600 }}>{format(start, 'HH:mm')}</span>
+      <span style={{ fontSize: 12, color: C.muted }}>{format(end, 'HH:mm')}</span>
+    </span>
+  )
+}
+
+function MoreLink({ href, onClick, children }: { href?: string; onClick?: () => void; children: React.ReactNode }) {
+  const style: React.CSSProperties = {
+    display: 'block', width: '100%', padding: '12px 0 2px', border: 'none', background: 'none', textAlign: 'center',
+    fontSize: 14, fontWeight: 600, color: C.ink, textDecoration: 'none', cursor: 'pointer', fontFamily: 'inherit',
+  }
+  return (
+    <div style={{ marginTop: 4, borderTop: `1px solid ${C.line}` }}>
+      {href
+        ? <Link href={href as never} style={style}>{children}</Link>
+        : <button onClick={onClick} style={style}>{children}</button>}
+    </div>
+  )
+}
+
+// ─── Page ───────────────────────────────────────────────────────────────────
+
+type TodayItem =
+  | { kind: 'session'; start: Date; end: Date; session: Session }
+  | { kind: 'group'; start: Date; end: Date; group: GroupSession }
+
+function Dashboard() {
+  const { user } = useAuth()
+  const [showAllUnpaid, setShowAllUnpaid] = useState(false)
+
+  const today = useMemo(() => new Date(), [])
+  const dayStart = useMemo(() => startOfDay(today), [today])
+  const dayEnd = useMemo(() => endOfDay(today), [today])
+  const now = today.getTime()
+
+  const { sessions: todaySessions, loading: loadingToday } = useSessions(dayStart, dayEnd)
+  const { groupSessions: todayGroups } = useGroupSessions(dayStart, dayEnd)
+  const { data: plannedSessions } = useCollection<Session>('sessions', [where('status', '==', 'planned')])
+  const { data: doneSessions } = useCollection<Session>('sessions', [where('status', '==', 'done')])
+  const { data: independentSessions } = useCollection<Session>('sessions', [where('isIndependent', '==', true)])
+  const { data: coaches } = useCollection<User>('users', [where('roles', 'array-contains', 'coach'), orderBy('firstName')])
+  const { data: clients } = useVisibleClients('firstName')
+
+  const coachMap = useMemo(() => new Map(coaches.map(c => [c.id, c])), [coaches])
+  const clientMap = useMemo(() => new Map(clients.map(c => [c.id, c])), [clients])
+
+  // Coachings du jour (individuels + collectifs), triés par heure
+  const todayItems = useMemo((): TodayItem[] => {
+    const items: TodayItem[] = [
+      ...todaySessions
+        .filter(s => s.status !== 'cancelled')
+        .map(s => ({ kind: 'session' as const, start: s.startAt.toDate(), end: s.endAt.toDate(), session: s })),
+      ...todayGroups
+        .filter(g => g.status !== 'cancelled')
+        .map(g => ({ kind: 'group' as const, start: g.startAt.toDate(), end: g.endAt.toDate(), group: g })),
+    ]
+    return items.sort((a, b) => a.start.getTime() - b.start.getTime())
+  }, [todaySessions, todayGroups])
+
+  // Séances passées encore « planifiées » (même logique que /to-close), plus anciennes d'abord
+  const toClose = useMemo(() =>
+    plannedSessions
+      .filter(s => s.endAt && s.endAt.toDate().getTime() <= now)
+      .sort((a, b) => a.endAt.toMillis() - b.endAt.toMillis()),
+  [plannedSessions, now])
+
+  // Coachings clôturés, non indépendants, dont au moins un client n'a pas encore payé
+  const unpaid = useMemo(() =>
+    doneSessions
+      .filter(s => !s.isIndependent && s.sessionType !== 'coach_training' && s.paymentStatus !== 'paid')
+      .flatMap(s => {
+        const dist = s.paymentDistribution ?? []
+        const open = dist.filter(p => UNPAID_STATUSES.includes(p.paymentStatus ?? s.paymentStatus))
+        if (dist.length === 0 && UNPAID_STATUSES.includes(s.paymentStatus)) {
+          return [{ session: s, clientIds: s.clientIds ?? [], amount: null as number | null, linkSent: s.paymentStatus === 'link_sent' }]
+        }
+        if (open.length === 0) return []
+        return [{
+          session: s,
+          clientIds: open.map(p => p.clientId),
+          amount: open.reduce((sum, p) => sum + Math.max(0, (p.amountDue ?? 0) - (p.amountPaid ?? 0)), 0),
+          linkSent: open.every(p => (p.paymentStatus ?? s.paymentStatus) === 'link_sent'),
+        }]
+      })
+      .sort((a, b) => a.session.startAt.toMillis() - b.session.startAt.toMillis()),
+  [doneSessions])
+  const unpaidTotal = useMemo(() => unpaid.reduce((sum, u) => sum + (u.amount ?? 0), 0), [unpaid])
+
+  // Location de salle due : séances indépendantes déjà passées, part du coach encore « pending »
+  const coachDebts = useMemo(() => {
+    const byCoach = new Map<string, { amount: number; count: number }>()
+    for (const s of independentSessions) {
+      if (s.status === 'cancelled' || s.startAt.toMillis() > now) continue
+      for (const e of s.roomRentalSnapshot ?? []) {
+        if (e.status !== 'pending' || !(e.amountDueToCompany > 0)) continue
+        const cur = byCoach.get(e.coachId) ?? { amount: 0, count: 0 }
+        byCoach.set(e.coachId, { amount: cur.amount + e.amountDueToCompany, count: cur.count + 1 })
+      }
+    }
+    return [...byCoach.entries()]
+      .map(([coachId, v]) => ({ coachId, coach: coachMap.get(coachId), ...v }))
+      .sort((a, b) => b.amount - a.amount)
+  }, [independentSessions, coachMap, now])
+  const debtTotal = useMemo(() => coachDebts.reduce((sum, d) => sum + d.amount, 0), [coachDebts])
+
+  const visibleUnpaid = showAllUnpaid ? unpaid : unpaid.slice(0, UNPAID_PREVIEW)
+  const dateLabel = format(today, 'EEEE d MMMM', { locale: fr })
+
+  return (
+    <ClientPage
+      title={`Bonjour ${user?.firstName ?? ''}`.trim()}
+      subtitle={dateLabel.charAt(0).toUpperCase() + dateLabel.slice(1)}
+      right={<BurgerButton />}
+    >
+      {/* Chiffres clés */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 8 }}>
+        <StatTile href="/to-close" dark icon={<CheckCircle2 size={18} />} value={String(toClose.length)} label="À clôturer" />
+        <StatTile href="/history" icon={<Wallet size={18} />} value={`${Math.round(unpaidTotal)}.-`} label="Impayés" />
+        <StatTile href="/admin/independent-tracking" icon={<KeyRound size={18} />} value={`${Math.round(debtTotal)}.-`} label="Location due" />
+      </div>
+
+      {/* Coachings du jour */}
+      <SectionTitle aside={todayItems.length > 0 ? `${todayItems.length} coaching${todayItems.length > 1 ? 's' : ''}` : undefined}>
+        Aujourd&apos;hui
+      </SectionTitle>
+      {loadingToday ? (
+        <div style={{ ...card, color: C.muted, fontSize: 14 }}>Chargement…</div>
+      ) : todayItems.length === 0 ? (
+        <EmptyCard icon={<CalendarDays size={20} />} title="Aucun coaching aujourd'hui" action={
+          <Link href="/calendar" style={{ fontSize: 14, fontWeight: 600, color: C.ink }}>Ouvrir le calendrier</Link>
+        } />
+      ) : (
+        <div style={{ ...card, paddingTop: 6, paddingBottom: 6 }}>
+          {todayItems.map((item, i) => {
+            const ended = item.end.getTime() <= now
+            const ongoing = !ended && item.start.getTime() <= now
+            if (item.kind === 'group') {
+              const g = item.group
+              const enrolled = (g.enrollments ?? []).filter(e => e.status === 'confirmed').length
+              return (
+                <Row
+                  key={`g-${g.id}`}
+                  href={`/manage-group-sessions/${g.id}`}
+                  divider={i > 0}
+                  left={<TimeBox start={item.start} end={item.end} />}
+                  title={g.title}
+                  sub={[coachNames(g.coachIds ?? [], coachMap), `${enrolled}/${g.maxParticipants} inscrits`].filter(Boolean).join(' · ')}
+                  right={ongoing ? <Pill tone="green">En cours</Pill> : <Pill tone="neutral">Collectif</Pill>}
+                />
+              )
+            }
+            const s = item.session
+            const names = clientNames(s.clientIds ?? [], clientMap)
+            const status = s.status === 'done'
+              ? <Pill tone="green">Clôturée</Pill>
+              : ongoing ? <Pill tone="green">En cours</Pill>
+              : ended ? <Pill tone="amber">À clôturer</Pill>
+              : s.isIndependent ? <Pill tone="neutral">Indép.</Pill>
+              : null
+            return (
+              <Row
+                key={`s-${s.id}`}
+                href={`/sessions/${s.id}`}
+                divider={i > 0}
+                left={<TimeBox start={item.start} end={item.end} />}
+                title={s.priceSnapshot?.serviceName ?? 'Coaching'}
+                sub={[coachNames(s.coachIds ?? [], coachMap), names].filter(Boolean).join(' · ')}
+                right={status}
+              />
+            )
+          })}
+        </div>
+      )}
+
+      {/* À clôturer */}
+      <SectionTitle aside={toClose.length > 0 ? `${toClose.length} séance${toClose.length > 1 ? 's' : ''}` : undefined}>
+        À clôturer
+      </SectionTitle>
+      {toClose.length === 0 ? (
+        <EmptyCard icon={<CheckCircle2 size={20} />} title="Tout est clôturé" />
+      ) : (
+        <div style={{ ...card, paddingTop: 6, paddingBottom: toClose.length > TO_CLOSE_PREVIEW ? 12 : 6 }}>
+          {toClose.slice(0, TO_CLOSE_PREVIEW).map((s, i) => {
+            const start = s.startAt.toDate()
+            const days = Math.floor((now - start.getTime()) / 86_400_000)
+            return (
+              <Row
+                key={s.id}
+                href={`/sessions/${s.id}`}
+                divider={i > 0}
+                left={<DateBox date={start} />}
+                title={s.priceSnapshot?.serviceName ?? 'Coaching'}
+                sub={[format(start, 'HH:mm'), coachNames(s.coachIds ?? [], coachMap)].filter(Boolean).join(' · ')}
+                right={<Pill tone={days >= 2 ? 'red' : 'amber'}>{days < 1 ? "Aujourd'hui" : `${days} j`}</Pill>}
+              />
+            )
+          })}
+          {toClose.length > TO_CLOSE_PREVIEW && (
+            <MoreLink href="/to-close">Voir les {toClose.length} séances</MoreLink>
+          )}
+        </div>
+      )}
+
+      {/* Coachings impayés (hors indépendants) */}
+      <SectionTitle aside={unpaid.length > 0 ? chf(unpaidTotal) : undefined}>Coachings impayés</SectionTitle>
+      {unpaid.length === 0 ? (
+        <EmptyCard icon={<Wallet size={20} />} title="Aucun impayé" text="Tous les coachings clôturés sont réglés." />
+      ) : (
+        <div style={{ ...card, paddingTop: 6, paddingBottom: unpaid.length > UNPAID_PREVIEW ? 12 : 6 }}>
+          {visibleUnpaid.map((u, i) => (
+            <Row
+              key={u.session.id}
+              href={`/sessions/${u.session.id}`}
+              divider={i > 0}
+              left={<DateBox date={u.session.startAt.toDate()} />}
+              title={clientNames(u.clientIds, clientMap) || u.session.priceSnapshot?.serviceName || 'Coaching'}
+              sub={[u.session.priceSnapshot?.serviceName, coachNames(u.session.coachIds ?? [], coachMap)].filter(Boolean).join(' · ')}
+              right={
+                <span style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4, flexShrink: 0 }}>
+                  {u.amount !== null && <span style={{ fontSize: 14, fontWeight: 600 }}>{chf(u.amount)}</span>}
+                  <Pill tone={u.linkSent ? 'neutral' : 'amber'}>{u.linkSent ? 'Lien envoyé' : 'À demander'}</Pill>
+                </span>
+              }
+            />
+          ))}
+          {unpaid.length > UNPAID_PREVIEW && (
+            <MoreLink onClick={() => setShowAllUnpaid(v => !v)}>
+              {showAllUnpaid ? 'Réduire' : `Voir les ${unpaid.length} coachings`}
+            </MoreLink>
+          )}
+        </div>
+      )}
+
+      {/* Location de salle due par les coachs indépendants */}
+      <SectionTitle aside={coachDebts.length > 0 ? chf(debtTotal) : undefined}>Coachs à encaisser</SectionTitle>
+      {coachDebts.length === 0 ? (
+        <EmptyCard icon={<KeyRound size={20} />} title="Rien à encaisser" text="Aucune location de salle en attente." />
+      ) : (
+        <div style={{ ...card, paddingTop: 6, paddingBottom: 6 }}>
+          {coachDebts.map((d, i) => (
+            <Row
+              key={d.coachId}
+              href="/admin/independent-tracking"
+              divider={i > 0}
+              left={
+                <span style={{
+                  width: 40, height: 40, borderRadius: 9999, flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center',
+                  background: d.coach?.color ?? C.graphite, color: '#fff', fontSize: 14, fontWeight: 600,
+                }}>
+                  {(d.coach?.firstName?.[0] ?? '?').toUpperCase()}
+                </span>
+              }
+              title={d.coach ? `${d.coach.firstName} ${d.coach.lastName}` : 'Coach inconnu'}
+              sub={`${d.count} séance${d.count > 1 ? 's' : ''} en attente`}
+              right={<span style={{ fontSize: 14, fontWeight: 600, flexShrink: 0 }}>{chf(d.amount)}</span>}
+            />
+          ))}
+        </div>
+      )}
+    </ClientPage>
+  )
+}
+
+export default function DashboardPage() {
+  return (
+    <AuthGuard requireAdmin>
+      <div className="client-theme" style={{ minHeight: '100dvh' }}>
+        <Dashboard />
+      </div>
+    </AuthGuard>
+  )
+}

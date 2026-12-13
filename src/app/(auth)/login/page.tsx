@@ -10,7 +10,7 @@ import { db } from '@/lib/firebase/firestore'
 import { useGoogleAuthRedirect } from '@/lib/hooks/useGoogleAuthRedirect'
 import Link from 'next/link'
 import { Eye, EyeOff } from 'lucide-react'
-import { CLIENT_HOME } from '@/lib/utils/client-routes'
+import { CLIENT_HOME, staffHome } from '@/lib/utils/client-routes'
 import { BrandLogo } from '@/components/shared/BrandLogo'
 import { C, card, primaryButton, secondaryButton, pageTitle, inputStyle, Field, GoogleIcon } from '@/components/client/ClientUI'
 
@@ -80,7 +80,7 @@ function LoginPageContent() {
       const userSnap = await getDoc(doc(db, 'users', cred.user.uid)).catch(() => null)
       const roles = (userSnap?.data()?.['roles'] as string[] | undefined) ?? []
       const isOnlyClient = roles.includes('client') && !roles.includes('coach') && !roles.includes('admin')
-      router.replace((redirectTo || (isOnlyClient ? CLIENT_HOME : '/calendar')) as never)
+      router.replace((redirectTo || (isOnlyClient ? CLIENT_HOME : staffHome(roles))) as never)
     } catch (err) {
       const code = (err as AuthError).code
       setError(FIREBASE_ERROR_MESSAGES[code] ?? 'Une erreur est survenue. Réessaie.')

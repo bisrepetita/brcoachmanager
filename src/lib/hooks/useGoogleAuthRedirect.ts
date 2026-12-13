@@ -6,7 +6,7 @@ import { getRedirectResult, signInWithPopup, signOut, type AuthError, type User 
 import { doc, getDoc } from 'firebase/firestore'
 import { auth, googleProvider } from '@/lib/firebase/auth'
 import { db } from '@/lib/firebase/firestore'
-import { CLIENT_HOME } from '@/lib/utils/client-routes'
+import { CLIENT_HOME, staffHome } from '@/lib/utils/client-routes'
 import { clearReferralCode, readReferralCode } from '@/lib/utils/referral'
 
 const GOOGLE_ERROR_MESSAGES: Record<string, string> = {
@@ -26,7 +26,7 @@ async function finishGoogleSignIn(user: User, router: ReturnType<typeof useRoute
     document.cookie = 'br_session=1; path=/; max-age=86400; SameSite=Strict'
     const roles = (userSnap.data()?.['roles'] as string[] | undefined) ?? []
     const isOnlyClient = roles.includes('client') && !roles.includes('coach') && !roles.includes('admin')
-    router.replace((redirectTo || (isOnlyClient ? CLIENT_HOME : '/calendar')) as never)
+    router.replace((redirectTo || (isOnlyClient ? CLIENT_HOME : staffHome(roles))) as never)
     return null
   }
 
