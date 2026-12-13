@@ -1,11 +1,11 @@
 'use client'
 
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import Link from 'next/link'
 import { format, startOfDay, endOfDay } from 'date-fns'
 import { fr } from 'date-fns/locale'
-import { orderBy, where } from 'firebase/firestore'
-import { Menu, ChevronRight, CalendarDays, CheckCircle2, Wallet, KeyRound } from 'lucide-react'
+import { orderBy, where, doc, updateDoc, serverTimestamp } from 'firebase/firestore'
+import { Menu, ChevronRight, CalendarDays, CheckCircle2, Wallet, KeyRound, Check } from 'lucide-react'
 import { AuthGuard } from '@/components/providers/AuthGuard'
 import { useBurgerMenu } from '@/components/layout/BurgerMenu'
 import { ClientPage, SectionTitle, EmptyCard } from '@/components/client/ClientPage'
@@ -15,6 +15,8 @@ import { useCollection } from '@/lib/hooks/useCollection'
 import { useSessions } from '@/lib/hooks/useSessions'
 import { useGroupSessions } from '@/lib/hooks/useGroupSessions'
 import { useVisibleClients } from '@/lib/hooks/useVisibleClients'
+import { logActivity } from '@/lib/services/activity.service'
+import { db } from '@/lib/firebase/firestore'
 import type { Session, GroupSession, User, Client, PaymentStatus } from '@/types'
 
 // Accueil admin : coachings du jour, séances à clôturer, coachings (non indépendants) impayés et
@@ -79,31 +81,75 @@ function StatTile({ href, icon, value, label, dark }: {
   )
 }
 
-/** Ligne cliquable d'une carte-liste : bloc gauche, texte, élément droit, flèche. */
-function Row({ href, left, title, sub, right, divider }: {
+/** Ligne cliquable d'une carte-liste : bloc gauche, texte, élément droit, puis flèche — ou une
+ *  action (bouton) placée hors du lien à la place de la flèche. */
+function Row({ href, left, title, sub, right, action, divider }: {
   href: string
   left: React.ReactNode
   title: React.ReactNode
   sub?: React.ReactNode
   right?: React.ReactNode
+  action?: React.ReactNode
   divider?: boolean
 }) {
   return (
-    <Link
-      href={href as never}
+    <div style={{ display: 'flex', alignItems: 'center', gap: 10, borderTop: divider ? `1px solid ${C.line}` : undefined }}>
+      <Link
+        href={href as never}
+        style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 12, padding: '12px 0', color: C.ink, textDecoration: 'none' }}
+      >
+        {left}
+        <span style={{ flex: 1, minWidth: 0 }}>
+          <span style={{ display: 'block', fontSize: 15, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{title}</span>
+          {sub && <span style={{ display: 'block', fontSize: 13, color: C.muted, marginTop: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sub}</span>}
+        </span>
+        {right}
+        {!action && <span style={{ ...arrowCircle, background: C.bg }}><ChevronRight size={15} /></span>}
+      </Link>
+      {action}
+    </div>
+  )
+}
+
+/** Bouton « Payé » en deux temps : 1er appui → « Confirmer », 2e appui → action. */
+function MarkPaidButton({ onConfirm }: { onConfirm: () => Promise<void> }) {
+  const [armed, setArmed] = useState(false)
+  const [saving, setSaving] = useState(false)
+
+  // Repasse au repos si le 2e appui ne vient pas
+  useEffect(() => {
+    if (!armed) return
+    const t = setTimeout(() => setArmed(false), 3000)
+    return () => clearTimeout(t)
+  }, [armed])
+
+  async function handleClick() {
+    if (!armed) { setArmed(true); return }
+    setSaving(true)
+    try {
+      await onConfirm()
+    } catch (err) {
+      alert('Erreur : ' + String(err))
+      setSaving(false)
+      setArmed(false)
+    }
+  }
+
+  return (
+    <button
+      onClick={handleClick}
+      disabled={saving}
+      className="press-effect"
       style={{
-        display: 'flex', alignItems: 'center', gap: 12, padding: '12px 0', color: C.ink, textDecoration: 'none',
-        borderTop: divider ? `1px solid ${C.line}` : undefined,
+        height: 34, padding: '0 12px', borderRadius: 9999, flexShrink: 0, cursor: 'pointer', fontFamily: 'inherit',
+        display: 'flex', alignItems: 'center', gap: 5, fontSize: 13, fontWeight: 600,
+        border: armed ? 'none' : `1px solid ${C.border}`,
+        background: armed ? C.green : 'transparent', color: armed ? '#fff' : C.ink, opacity: saving ? 0.5 : 1,
       }}
     >
-      {left}
-      <span style={{ flex: 1, minWidth: 0 }}>
-        <span style={{ display: 'block', fontSize: 15, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{title}</span>
-        {sub && <span style={{ display: 'block', fontSize: 13, color: C.muted, marginTop: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sub}</span>}
-      </span>
-      {right}
-      <span style={{ ...arrowCircle, background: C.bg }}><ChevronRight size={15} /></span>
-    </Link>
+      <Check size={14} />
+      {saving ? '…' : armed ? 'Confirmer' : 'Payé'}
+    </button>
   )
 }
 
@@ -196,6 +242,29 @@ function Dashboard() {
       })
       .sort((a, b) => a.session.startAt.toMillis() - b.session.startAt.toMillis()),
   [doneSessions])
+  // Passe en « payé » les clients encore impayés de la séance (même logique que la fiche séance)
+  async function markSessionPaid(s: Session, clientIds: string[]) {
+    const dist = s.paymentDistribution ?? []
+    const updated = dist.map(p =>
+      clientIds.includes(p.clientId) && UNPAID_STATUSES.includes(p.paymentStatus ?? s.paymentStatus)
+        ? { ...p, paymentStatus: 'paid' as const, amountPaid: p.amountDue }
+        : p
+    )
+    const allSettled = updated.every(p => p.paymentStatus === 'paid' || p.paymentStatus === 'offered' || p.paymentStatus === 'credits')
+    await updateDoc(doc(db, 'sessions', s.id), {
+      paymentDistribution: updated,
+      paymentStatus: allSettled ? 'paid' : s.paymentStatus,
+      updatedAt: serverTimestamp(),
+    })
+    if (user) {
+      logActivity({
+        userId: user.id, userFirstName: user.firstName, userLastName: user.lastName, action: 'payment_updated',
+        description: `Marqué payé (accueil) · ${clientNames(clientIds, clientMap) || 'clients'} · ${s.priceSnapshot?.serviceName ?? 'Séance'} · ${format(s.startAt.toDate(), 'd MMM yyyy', { locale: fr })}`,
+        sessionId: s.id,
+      })
+    }
+  }
+
   const unpaidTotal = useMemo(() => unpaid.reduce((sum, u) => sum + (u.amount ?? 0), 0), [unpaid])
 
   // Location de salle due : séances indépendantes déjà passées, part du coach encore « pending »
@@ -326,13 +395,14 @@ function Dashboard() {
               divider={i > 0}
               left={<DateBox date={u.session.startAt.toDate()} />}
               title={clientNames(u.clientIds, clientMap) || u.session.priceSnapshot?.serviceName || 'Coaching'}
-              sub={[u.session.priceSnapshot?.serviceName, coachNames(u.session.coachIds ?? [], coachMap)].filter(Boolean).join(' · ')}
-              right={
-                <span style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4, flexShrink: 0 }}>
-                  {u.amount !== null && <span style={{ fontSize: 14, fontWeight: 600 }}>{chf(u.amount)}</span>}
-                  <Pill tone={u.linkSent ? 'neutral' : 'amber'}>{u.linkSent ? 'Lien envoyé' : 'À demander'}</Pill>
-                </span>
+              sub={
+                <>
+                  <span style={{ color: u.linkSent ? C.muted : C.amber, fontWeight: 600 }}>{u.linkSent ? 'Lien envoyé' : 'À demander'}</span>
+                  {[u.session.priceSnapshot?.serviceName, coachNames(u.session.coachIds ?? [], coachMap)].filter(Boolean).map(t => ` · ${t}`).join('')}
+                </>
               }
+              right={u.amount !== null && <span style={{ fontSize: 14, fontWeight: 600, flexShrink: 0, whiteSpace: 'nowrap' }}>{u.amount.toFixed(2)}</span>}
+              action={<MarkPaidButton onConfirm={() => markSessionPaid(u.session, u.clientIds)} />}
             />
           ))}
           {unpaid.length > UNPAID_PREVIEW && (
