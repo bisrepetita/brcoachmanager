@@ -393,7 +393,7 @@ function Dashboard() {
               key={u.session.id}
               href={`/sessions/${u.session.id}`}
               divider={i > 0}
-              left={<DateBox date={u.session.startAt.toDate()} />}
+              left={<DateBox date={u.session.startAt.toDate()} month />}
               title={clientNames(u.clientIds, clientMap) || u.session.priceSnapshot?.serviceName || 'Coaching'}
               sub={
                 <>

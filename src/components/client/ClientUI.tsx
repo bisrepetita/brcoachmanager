@@ -40,8 +40,9 @@ export const pageTitle: React.CSSProperties = {
   margin: 0, fontSize: 36, fontWeight: 400, letterSpacing: '-0.035em', lineHeight: 1.1,
 }
 
-/** Bloc jour (« VEN. 16 ») — noir pour la séance mise en avant, gris clair dans les listes. */
-export function DateBox({ date, dark, light }: { date: Date; dark?: boolean; light?: boolean }) {
+/** Bloc jour (« VEN. 16 ») — noir pour la séance mise en avant, gris clair dans les listes.
+ *  `month` ajoute le mois en dessous (« NOV. »), pour les dates qui ne sont pas proches. */
+export function DateBox({ date, dark, light, month }: { date: Date; dark?: boolean; light?: boolean; month?: boolean }) {
   const big = dark || light
   const size = big ? { width: 64, height: 68, radius: 14, day: 26 } : { width: 46, height: 50, radius: 10, day: 19 }
   return (
@@ -54,6 +55,11 @@ export function DateBox({ date, dark, light }: { date: Date; dark?: boolean; lig
         {format(date, 'EEE', { locale: fr })}
       </span>
       <span style={{ fontSize: size.day, fontWeight: 600, lineHeight: 1.05 }}>{format(date, 'd')}</span>
+      {month && (
+        <span style={{ fontSize: dark ? 11 : 9, fontWeight: 600, textTransform: 'uppercase', lineHeight: 1.2 }}>
+          {format(date, 'MMM', { locale: fr })}
+        </span>
+      )}
     </div>
   )
 }
