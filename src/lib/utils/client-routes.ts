@@ -2,9 +2,9 @@
 // page coach/admin). Un visiteur non connecté, lui, arrive sur le Planning.
 export const CLIENT_HOME = '/home'
 
-// Page d'arrivée d'un admin (tableau de bord) ; un coach non-admin arrive sur son calendrier.
+// Page d'arrivée d'un admin ou d'un coach : le tableau de bord (contenu adapté au rôle).
 export const ADMIN_HOME = '/dashboard'
-export const COACH_HOME = '/calendar'
+export const COACH_HOME = '/dashboard'
 
 export function staffHome(roles: string[]): string {
   return roles.includes('admin') ? ADMIN_HOME : COACH_HOME

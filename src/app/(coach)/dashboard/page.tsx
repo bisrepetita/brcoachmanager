@@ -6,7 +6,6 @@ import { format, addDays } from 'date-fns'
 import { fr } from 'date-fns/locale'
 import { orderBy, where, doc, updateDoc, serverTimestamp } from 'firebase/firestore'
 import { Menu, ChevronRight, CalendarDays, CheckCircle2, Wallet, KeyRound, Check } from 'lucide-react'
-import { AuthGuard } from '@/components/providers/AuthGuard'
 import { useBurgerMenu } from '@/components/layout/BurgerMenu'
 import { ClientPage, SectionTitle, EmptyCard } from '@/components/client/ClientPage'
 import { C, card, arrowCircle, DateBox, Pill } from '@/components/client/ClientUI'
@@ -19,8 +18,10 @@ import { logActivity } from '@/lib/services/activity.service'
 import { db } from '@/lib/firebase/firestore'
 import type { Session, GroupSession, User, Client, PaymentStatus } from '@/types'
 
-// Accueil admin : coachings du jour, séances à clôturer, coachings (non indépendants) impayés et
-// location de salle due par les coachs indépendants. Design « Chaleureux monochrome » (.client-theme).
+// Accueil coach/admin : prochaines séances, séances à clôturer, coachings (non indépendants)
+// impayés et location de salle due. L'admin voit tout (filtre par coach sur les prochaines
+// séances) ; un coach ne voit que ses propres séances et sa propre location de salle.
+// Design « Chaleureux monochrome » (.client-theme).
 
 const UPCOMING_PREVIEW = 6
 const UPCOMING_DAYS = 30
@@ -200,7 +201,8 @@ type UpcomingItem =
   | { kind: 'group'; start: Date; end: Date; group: GroupSession }
 
 function Dashboard() {
-  const { user } = useAuth()
+  const { user, isAdmin } = useAuth()
+  const uid = user?.id
   const [showAllUnpaid, setShowAllUnpaid] = useState(false)
   const [showAllUpcoming, setShowAllUpcoming] = useState(false)
   const [coachFilter, setCoachFilter] = useState<string | null>(null)
@@ -213,9 +215,17 @@ function Dashboard() {
 
   const { sessions: upcomingSessions, loading: loadingUpcoming } = useSessions(upcomingStart, upcomingEnd)
   const { groupSessions: upcomingGroups } = useGroupSessions(upcomingStart, upcomingEnd)
-  const { data: plannedSessions } = useCollection<Session>('sessions', [where('status', '==', 'planned')])
-  const { data: doneSessions } = useCollection<Session>('sessions', [where('status', '==', 'done')])
-  const { data: independentSessions } = useCollection<Session>('sessions', [where('isIndependent', '==', true)])
+  // Admin : requêtes globales. Coach : uniquement ses séances (les rules refusent les autres),
+  // réparties ensuite côté client.
+  const { data: adminPlanned } = useCollection<Session>('sessions', [where('status', '==', 'planned')], { enabled: isAdmin })
+  const { data: adminDone } = useCollection<Session>('sessions', [where('status', '==', 'done')], { enabled: isAdmin })
+  const { data: adminIndependent } = useCollection<Session>('sessions', [where('isIndependent', '==', true)], { enabled: isAdmin })
+  const { data: mySessions } = useCollection<Session>(
+    'sessions', uid ? [where('coachIds', 'array-contains', uid)] : [], { enabled: !isAdmin && !!uid }
+  )
+  const plannedSessions = useMemo(() => isAdmin ? adminPlanned : mySessions.filter(s => s.status === 'planned'), [isAdmin, adminPlanned, mySessions])
+  const doneSessions = useMemo(() => isAdmin ? adminDone : mySessions.filter(s => s.status === 'done'), [isAdmin, adminDone, mySessions])
+  const independentSessions = useMemo(() => isAdmin ? adminIndependent : mySessions.filter(s => s.isIndependent), [isAdmin, adminIndependent, mySessions])
   const { data: coaches } = useCollection<User>('users', [where('roles', 'array-contains', 'coach'), orderBy('firstName')])
   const { data: clients } = useVisibleClients('firstName')
 
@@ -297,6 +307,7 @@ function Dashboard() {
       if (s.status === 'cancelled' || s.startAt.toMillis() > now) continue
       for (const e of s.roomRentalSnapshot ?? []) {
         if (e.status !== 'pending' || !(e.amountDueToCompany > 0)) continue
+        if (!isAdmin && e.coachId !== uid) continue
         const cur = byCoach.get(e.coachId) ?? { amount: 0, count: 0 }
         byCoach.set(e.coachId, { amount: cur.amount + e.amountDueToCompany, count: cur.count + 1 })
       }
@@ -304,7 +315,7 @@ function Dashboard() {
     return [...byCoach.entries()]
       .map(([coachId, v]) => ({ coachId, coach: coachMap.get(coachId), ...v }))
       .sort((a, b) => b.amount - a.amount)
-  }, [independentSessions, coachMap, now])
+  }, [independentSessions, coachMap, now, isAdmin, uid])
   const debtTotal = useMemo(() => coachDebts.reduce((sum, d) => sum + d.amount, 0), [coachDebts])
 
   const visibleUnpaid = showAllUnpaid ? unpaid : unpaid.slice(0, UNPAID_PREVIEW)
@@ -320,12 +331,12 @@ function Dashboard() {
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 8 }}>
         <StatTile href="/to-close" dark icon={<CheckCircle2 size={18} />} value={String(toClose.length)} label="À clôturer" />
         <StatTile href="/history" icon={<Wallet size={18} />} value={`${Math.round(unpaidTotal)}.-`} label="Impayés" />
-        <StatTile href="/admin/independent-tracking" icon={<KeyRound size={18} />} value={`${Math.round(debtTotal)}.-`} label="Location due" />
+        <StatTile href={isAdmin ? '/admin/independent-tracking' : '/independent'} icon={<KeyRound size={18} />} value={`${Math.round(debtTotal)}.-`} label="Location due" />
       </div>
 
       {/* Prochaines séances */}
       <SectionTitle aside={`${UPCOMING_DAYS} prochains jours`}>Prochaines séances</SectionTitle>
-      {activeCoaches.length > 1 && (
+      {isAdmin && activeCoaches.length > 1 && (
         <CoachFilter coaches={activeCoaches} value={coachFilter} onChange={c => { setCoachFilter(c); setShowAllUpcoming(false) }} />
       )}
       {loadingUpcoming ? (
@@ -439,9 +450,29 @@ function Dashboard() {
         </div>
       )}
 
-      {/* Location de salle due par les coachs indépendants */}
-      <SectionTitle aside={coachDebts.length > 0 ? chf(debtTotal) : undefined}>Coachs à encaisser</SectionTitle>
-      {coachDebts.length === 0 ? (
+      {/* Location de salle due — coach : sa propre dette uniquement */}
+      {!isAdmin && (
+        <>
+          <SectionTitle>Ma location de salle</SectionTitle>
+          {coachDebts.length === 0 ? (
+            <EmptyCard icon={<KeyRound size={20} />} title="Rien à verser" text="Aucune location de salle en attente." />
+          ) : (
+            <div style={{ ...card, paddingTop: 6, paddingBottom: 6 }}>
+              <Row
+                href="/independent"
+                left={<span style={{ ...arrowCircle, width: 40, height: 40, background: C.stone }}><KeyRound size={18} /></span>}
+                title="À verser à Bis Repetita"
+                sub={`${coachDebts[0]!.count} séance${coachDebts[0]!.count > 1 ? 's' : ''} en attente`}
+                right={<span style={{ fontSize: 14, fontWeight: 600, flexShrink: 0 }}>{chf(debtTotal)}</span>}
+              />
+            </div>
+          )}
+        </>
+      )}
+
+      {/* Location de salle due par les coachs indépendants — admin */}
+      {isAdmin && <SectionTitle aside={coachDebts.length > 0 ? chf(debtTotal) : undefined}>Coachs à encaisser</SectionTitle>}
+      {!isAdmin ? null : coachDebts.length === 0 ? (
         <EmptyCard icon={<KeyRound size={20} />} title="Rien à encaisser" text="Aucune location de salle en attente." />
       ) : (
         <div style={{ ...card, paddingTop: 6, paddingBottom: 6 }}>
@@ -471,10 +502,8 @@ function Dashboard() {
 
 export default function DashboardPage() {
   return (
-    <AuthGuard requireAdmin>
-      <div className="client-theme" style={{ minHeight: '100dvh' }}>
-        <Dashboard />
-      </div>
-    </AuthGuard>
+    <div className="client-theme" style={{ minHeight: '100dvh' }}>
+      <Dashboard />
+    </div>
   )
 }

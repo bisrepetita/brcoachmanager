@@ -43,6 +43,7 @@ const ADMIN_LINKS = [
 ] as const
 
 const COACH_LINKS = [
+  { href: '/history', label: 'Historique', description: 'Séances clôturées et paiements', icon: History },
   { href: '/manage-group-sessions', label: 'Séances collectives', description: 'Cours avec inscription client', icon: Users2 },
   { href: '/independent', label: 'Suivi location de salle', description: 'Montants dus à l\'entreprise', icon: BarChart2 },
 ] as const
