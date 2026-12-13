@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from 'react'
 import Link from 'next/link'
-import { format, startOfDay, endOfDay } from 'date-fns'
+import { format, addDays } from 'date-fns'
 import { fr } from 'date-fns/locale'
 import { orderBy, where, doc, updateDoc, serverTimestamp } from 'firebase/firestore'
 import { Menu, ChevronRight, CalendarDays, CheckCircle2, Wallet, KeyRound, Check } from 'lucide-react'
@@ -22,6 +22,8 @@ import type { Session, GroupSession, User, Client, PaymentStatus } from '@/types
 // Accueil admin : coachings du jour, séances à clôturer, coachings (non indépendants) impayés et
 // location de salle due par les coachs indépendants. Design « Chaleureux monochrome » (.client-theme).
 
+const UPCOMING_PREVIEW = 6
+const UPCOMING_DAYS = 30
 const TO_CLOSE_PREVIEW = 4
 const UNPAID_PREVIEW = 5
 const UNPAID_STATUSES: PaymentStatus[] = ['payment_to_request', 'link_sent']
@@ -153,12 +155,27 @@ function MarkPaidButton({ onConfirm }: { onConfirm: () => Promise<void> }) {
   )
 }
 
-function TimeBox({ start, end }: { start: Date; end: Date }) {
+/** Pastilles de filtre par coach (« Tous », puis un par coach) — défilement horizontal. */
+function CoachFilter({ coaches, value, onChange }: {
+  coaches: User[]
+  value: string | null
+  onChange: (coachId: string | null) => void
+}) {
+  const chip = (active: boolean): React.CSSProperties => ({
+    height: 34, padding: '0 14px', borderRadius: 9999, flexShrink: 0, cursor: 'pointer', fontFamily: 'inherit',
+    display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 600, whiteSpace: 'nowrap',
+    border: active ? 'none' : `1px solid ${C.border}`, background: active ? C.charcoal : 'transparent', color: active ? '#fff' : C.ink,
+  })
   return (
-    <span style={{ width: 50, flexShrink: 0, display: 'flex', flexDirection: 'column' }}>
-      <span style={{ fontSize: 15, fontWeight: 600 }}>{format(start, 'HH:mm')}</span>
-      <span style={{ fontSize: 12, color: C.muted }}>{format(end, 'HH:mm')}</span>
-    </span>
+    <div className="no-scrollbar" style={{ display: 'flex', gap: 6, overflowX: 'auto', margin: '0 -20px', padding: '0 20px' }}>
+      <button onClick={() => onChange(null)} style={chip(value === null)}>Tous</button>
+      {coaches.map(c => (
+        <button key={c.id} onClick={() => onChange(value === c.id ? null : c.id)} style={chip(value === c.id)}>
+          <span style={{ width: 8, height: 8, borderRadius: 9999, background: c.color ?? C.graphite }} />
+          {c.firstName}
+        </button>
+      ))}
+    </div>
   )
 }
 
@@ -178,21 +195,24 @@ function MoreLink({ href, onClick, children }: { href?: string; onClick?: () => 
 
 // ─── Page ───────────────────────────────────────────────────────────────────
 
-type TodayItem =
+type UpcomingItem =
   | { kind: 'session'; start: Date; end: Date; session: Session }
   | { kind: 'group'; start: Date; end: Date; group: GroupSession }
 
 function Dashboard() {
   const { user } = useAuth()
   const [showAllUnpaid, setShowAllUnpaid] = useState(false)
+  const [showAllUpcoming, setShowAllUpcoming] = useState(false)
+  const [coachFilter, setCoachFilter] = useState<string | null>(null)
 
   const today = useMemo(() => new Date(), [])
-  const dayStart = useMemo(() => startOfDay(today), [today])
-  const dayEnd = useMemo(() => endOfDay(today), [today])
   const now = today.getTime()
+  // On remonte 12h pour garder les séances en cours ; fenêtre de 30 jours à venir
+  const upcomingStart = useMemo(() => new Date(now - 12 * 60 * 60 * 1000), [now])
+  const upcomingEnd = useMemo(() => addDays(today, UPCOMING_DAYS), [today])
 
-  const { sessions: todaySessions, loading: loadingToday } = useSessions(dayStart, dayEnd)
-  const { groupSessions: todayGroups } = useGroupSessions(dayStart, dayEnd)
+  const { sessions: upcomingSessions, loading: loadingUpcoming } = useSessions(upcomingStart, upcomingEnd)
+  const { groupSessions: upcomingGroups } = useGroupSessions(upcomingStart, upcomingEnd)
   const { data: plannedSessions } = useCollection<Session>('sessions', [where('status', '==', 'planned')])
   const { data: doneSessions } = useCollection<Session>('sessions', [where('status', '==', 'done')])
   const { data: independentSessions } = useCollection<Session>('sessions', [where('isIndependent', '==', true)])
@@ -202,18 +222,21 @@ function Dashboard() {
   const coachMap = useMemo(() => new Map(coaches.map(c => [c.id, c])), [coaches])
   const clientMap = useMemo(() => new Map(clients.map(c => [c.id, c])), [clients])
 
-  // Coachings du jour (individuels + collectifs), triés par heure
-  const todayItems = useMemo((): TodayItem[] => {
-    const items: TodayItem[] = [
-      ...todaySessions
-        .filter(s => s.status !== 'cancelled')
+  // Prochaines séances (individuelles + collectives, en cours comprises), filtrables par coach
+  const activeCoaches = useMemo(() => coaches.filter(c => c.active !== false), [coaches])
+  const upcomingItems = useMemo((): UpcomingItem[] => {
+    const byCoach = (ids: string[] | undefined) => !coachFilter || (ids ?? []).includes(coachFilter)
+    const items: UpcomingItem[] = [
+      ...upcomingSessions
+        .filter(s => s.status !== 'cancelled' && s.endAt.toMillis() > now && byCoach(s.coachIds))
         .map(s => ({ kind: 'session' as const, start: s.startAt.toDate(), end: s.endAt.toDate(), session: s })),
-      ...todayGroups
-        .filter(g => g.status !== 'cancelled')
+      ...upcomingGroups
+        .filter(g => g.status !== 'cancelled' && g.endAt.toMillis() > now && byCoach(g.coachIds))
         .map(g => ({ kind: 'group' as const, start: g.startAt.toDate(), end: g.endAt.toDate(), group: g })),
     ]
     return items.sort((a, b) => a.start.getTime() - b.start.getTime())
-  }, [todaySessions, todayGroups])
+  }, [upcomingSessions, upcomingGroups, coachFilter, now])
+  const visibleUpcoming = showAllUpcoming ? upcomingItems : upcomingItems.slice(0, UPCOMING_PREVIEW)
 
   // Séances passées encore « planifiées » (même logique que /to-close), plus anciennes d'abord
   const toClose = useMemo(() =>
@@ -300,21 +323,22 @@ function Dashboard() {
         <StatTile href="/admin/independent-tracking" icon={<KeyRound size={18} />} value={`${Math.round(debtTotal)}.-`} label="Location due" />
       </div>
 
-      {/* Coachings du jour */}
-      <SectionTitle aside={todayItems.length > 0 ? `${todayItems.length} coaching${todayItems.length > 1 ? 's' : ''}` : undefined}>
-        Aujourd&apos;hui
-      </SectionTitle>
-      {loadingToday ? (
+      {/* Prochaines séances */}
+      <SectionTitle aside={`${UPCOMING_DAYS} prochains jours`}>Prochaines séances</SectionTitle>
+      {activeCoaches.length > 1 && (
+        <CoachFilter coaches={activeCoaches} value={coachFilter} onChange={c => { setCoachFilter(c); setShowAllUpcoming(false) }} />
+      )}
+      {loadingUpcoming ? (
         <div style={{ ...card, color: C.muted, fontSize: 14 }}>Chargement…</div>
-      ) : todayItems.length === 0 ? (
-        <EmptyCard icon={<CalendarDays size={20} />} title="Aucun coaching aujourd'hui" action={
+      ) : upcomingItems.length === 0 ? (
+        <EmptyCard icon={<CalendarDays size={20} />} title="Aucune séance à venir" text={coachFilter ? 'Rien de prévu pour ce coach.' : undefined} action={
           <Link href="/calendar" style={{ fontSize: 14, fontWeight: 600, color: C.ink }}>Ouvrir le calendrier</Link>
         } />
       ) : (
-        <div style={{ ...card, paddingTop: 6, paddingBottom: 6 }}>
-          {todayItems.map((item, i) => {
-            const ended = item.end.getTime() <= now
-            const ongoing = !ended && item.start.getTime() <= now
+        <div style={{ ...card, paddingTop: 6, paddingBottom: upcomingItems.length > UPCOMING_PREVIEW ? 12 : 6 }}>
+          {visibleUpcoming.map((item, i) => {
+            const ongoing = item.start.getTime() <= now
+            const hours = `${format(item.start, 'HH:mm')}–${format(item.end, 'HH:mm')}`
             if (item.kind === 'group') {
               const g = item.group
               const enrolled = (g.enrollments ?? []).filter(e => e.status === 'confirmed').length
@@ -323,19 +347,16 @@ function Dashboard() {
                   key={`g-${g.id}`}
                   href={`/manage-group-sessions/${g.id}`}
                   divider={i > 0}
-                  left={<TimeBox start={item.start} end={item.end} />}
+                  left={<DateBox date={item.start} />}
                   title={g.title}
-                  sub={[coachNames(g.coachIds ?? [], coachMap), `${enrolled}/${g.maxParticipants} inscrits`].filter(Boolean).join(' · ')}
+                  sub={[hours, coachNames(g.coachIds ?? [], coachMap), `${enrolled}/${g.maxParticipants} inscrits`].filter(Boolean).join(' · ')}
                   right={ongoing ? <Pill tone="green">En cours</Pill> : <Pill tone="neutral">Collectif</Pill>}
                 />
               )
             }
             const s = item.session
             const names = clientNames(s.clientIds ?? [], clientMap)
-            const status = s.status === 'done'
-              ? <Pill tone="green">Clôturée</Pill>
-              : ongoing ? <Pill tone="green">En cours</Pill>
-              : ended ? <Pill tone="amber">À clôturer</Pill>
+            const status = ongoing ? <Pill tone="green">En cours</Pill>
               : s.isIndependent ? <Pill tone="neutral">Indép.</Pill>
               : null
             return (
@@ -343,13 +364,18 @@ function Dashboard() {
                 key={`s-${s.id}`}
                 href={`/sessions/${s.id}`}
                 divider={i > 0}
-                left={<TimeBox start={item.start} end={item.end} />}
+                left={<DateBox date={item.start} />}
                 title={s.priceSnapshot?.serviceName ?? 'Coaching'}
-                sub={[coachNames(s.coachIds ?? [], coachMap), names].filter(Boolean).join(' · ')}
+                sub={[hours, coachNames(s.coachIds ?? [], coachMap), names].filter(Boolean).join(' · ')}
                 right={status}
               />
             )
           })}
+          {upcomingItems.length > UPCOMING_PREVIEW && (
+            <MoreLink onClick={() => setShowAllUpcoming(v => !v)}>
+              {showAllUpcoming ? 'Réduire' : `Voir les ${upcomingItems.length} séances`}
+            </MoreLink>
+          )}
         </div>
       )}
 
