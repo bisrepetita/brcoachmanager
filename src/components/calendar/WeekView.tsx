@@ -5,6 +5,7 @@ import { format, isSameDay, isToday, startOfWeek, addDays } from 'date-fns'
 import { fr } from 'date-fns/locale'
 import { SessionBlock } from './SessionBlock'
 import { layoutSessions } from './layoutSessions'
+import { externalEventStyle } from './externalEventStyle'
 import type { Session, User, Service, Client, ClientGroup } from '@/types'
 
 const START_HOUR = 6
@@ -18,7 +19,9 @@ function toTopPx(date: Date) {
   return (date.getHours() * 60 + date.getMinutes() - START_HOUR * 60) * (HOUR_PX / 60)
 }
 
-interface ExternalEvent { uid: string; title: string; start: string; end: string }
+// tone : 'google' (agenda Google, défaut) ou 'busy' (lieu occupé par une séance d'un autre coach
+// ou bloqué par l'admin — affiché sans détail)
+interface ExternalEvent { uid: string; title: string; start: string; end: string; tone?: 'google' | 'busy' }
 
 interface Props {
   anchor: Date
@@ -161,8 +164,8 @@ export function WeekView({ anchor, sessions, coachMap, serviceMap, clientMap, gr
                 const top = toTopPx(s), height = Math.max(20, (en.getTime() - s.getTime()) / 60000 * (HOUR_PX / 60))
                 return (
                   <div key={e.uid} className="absolute z-5 pointer-events-none" style={{ top, height, left: 1, right: 1 }}>
-                    <div style={{ position: 'absolute', inset: 0, borderRadius: 5, background: 'rgba(66,133,244,0.12)', borderLeft: '3px solid #4285F4', padding: '1px 4px', overflow: 'hidden' }}>
-                      <p style={{ fontSize: 9, color: '#4285F4', fontWeight: 600, lineHeight: 1.2, margin: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{e.title}</p>
+                    <div style={{ position: 'absolute', inset: 0, borderRadius: 5, ...externalEventStyle(e.tone).box, padding: '1px 4px', overflow: 'hidden' }}>
+                      <p style={{ fontSize: 9, color: externalEventStyle(e.tone).text, fontWeight: 600, lineHeight: 1.2, margin: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{e.title}</p>
                     </div>
                   </div>
                 )

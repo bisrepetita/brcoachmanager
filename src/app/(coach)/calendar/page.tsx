@@ -22,7 +22,9 @@ import { useSessions } from '@/lib/hooks/useSessions'
 import { useGroupSessions } from '@/lib/hooks/useGroupSessions'
 import { useCollection } from '@/lib/hooks/useCollection'
 import { useVisibleClients } from '@/lib/hooks/useVisibleClients'
-import type { User, Service, Session, Client, ClientGroup } from '@/types'
+import { useLocationOccupancy } from '@/lib/hooks/useLocationOccupancy'
+import { canUseLocation, expandLocationBlocks } from '@/lib/utils/location-access'
+import type { User, Service, Session, Client, ClientGroup, Location, LocationBlock } from '@/types'
 
 type CalView = 'day' | 'week' | 'month'
 
@@ -169,14 +171,90 @@ export default function CalendarPage() {
     }).finally(() => setGcalLoading(false))
   }, [user?.googleCalendarUrl, user?.id, gcalRefreshCount])
 
+  // Lieux. Coach : séances des autres coachs ET blocages posés par l'admin, affichés pareil
+  // (« Occupé · lieu », sans détail) sur les lieux auxquels il a accès. Admin : il voit déjà toutes
+  // les séances ; les blocages lui sont montrés comme des séances « Bloqué » cliquables.
+  const { data: allLocations } = useCollection<Location>('locations', [orderBy('name')])
+  const { data: locationBlocks } = useCollection<LocationBlock>('locationBlocks', [orderBy('date')])
+  const { busy } = useLocationOccupancy(range.start, range.end, !!user && !isAdmin)
+  const blockOccurrences = useMemo(
+    () => expandLocationBlocks(locationBlocks, range.start, range.end),
+    [locationBlocks, range]
+  )
+
+  const locationEvents = useMemo(() => {
+    if (isAdmin) return []
+    const accessible = new Map(
+      allLocations.filter(l => l.active !== false && canUseLocation(l, user?.id, false)).map(l => [l.id, l.name])
+    )
+    // Créneaux occupés fusionnés par lieu (plusieurs séances/blocages simultanés = un seul bloc)
+    const byLocation = new Map<string, { start: Date; end: Date }[]>()
+    const add = (locationId: string, start: Date, end: Date) => {
+      if (!accessible.has(locationId)) return
+      byLocation.set(locationId, [...(byLocation.get(locationId) ?? []), { start, end }])
+    }
+    for (const b of busy) if (!b.own) add(b.locationId, b.start, b.end)
+    for (const o of blockOccurrences) add(o.locationId, o.start, o.end)
+
+    const events: { uid: string; title: string; start: string; end: string; tone: 'busy' }[] = []
+    for (const [locationId, slots] of byLocation) {
+      slots.sort((a, b) => a.start.getTime() - b.start.getTime())
+      const merged: { start: Date; end: Date }[] = []
+      for (const slot of slots) {
+        const last = merged[merged.length - 1]
+        if (last && slot.start < last.end) { if (slot.end > last.end) last.end = slot.end }
+        else merged.push({ ...slot })
+      }
+      for (const m of merged) {
+        events.push({ uid: `busy_${locationId}_${m.start.getTime()}`, title: `Occupé · ${accessible.get(locationId)}`, start: m.start.toISOString(), end: m.end.toISOString(), tone: 'busy' })
+      }
+    }
+    return events
+  }, [allLocations, blockOccurrences, busy, user?.id, isAdmin])
+
   const visibleExternalEvents = useMemo(() => {
-    if (!showGcal) return []
-    return externalEvents.filter(e => {
+    const google = !showGcal ? [] : externalEvents.filter(e => {
       const s = new Date(e.start)
       const en = new Date(e.end)
       return s < range.end && en > range.start
     })
-  }, [externalEvents, range, showGcal])
+    return [...locationEvents, ...google]
+  }, [externalEvents, range, showGcal, locationEvents])
+
+  // Admin : blocages projetés en séances virtuelles (même principe que les séances collectives)
+  const BLOCK_COACH_ID = '__block__'
+  const { blockSessions, blockServiceMap } = useMemo(() => {
+    const svc = new Map<string, Service>()
+    if (!isAdmin) return { blockSessions: [] as Session[], blockServiceMap: svc }
+    const names = new Map(allLocations.map(l => [l.id, l.name]))
+    const sessions = blockOccurrences.map(o => {
+      const fakeId = `__block__${o.key}`
+      svc.set(fakeId, {
+        id: fakeId,
+        name: `Bloqué · ${names.get(o.locationId) ?? 'Lieu'}${o.reason ? ` · ${o.reason}` : ''}`,
+        price: 0, pricingMode: 'per_person', independentRoomRentalPrice: 0, active: true,
+      } as Service)
+      return {
+        id: fakeId,
+        coachIds: [BLOCK_COACH_ID],
+        clientIds: [],
+        locationId: o.locationId,
+        serviceId: fakeId,
+        startAt: Timestamp.fromDate(o.start),
+        endAt: Timestamp.fromDate(o.end),
+        isIndependent: false,
+        status: 'planned',
+        paymentStatus: 'offered',
+        paymentDistribution: [],
+        priceSnapshot: { serviceName: 'Blocage', basePrice: 0, pricingMode: 'per_person' },
+      } as unknown as Session
+    })
+    return { blockSessions: sessions, blockServiceMap: svc }
+  }, [isAdmin, allLocations, blockOccurrences])
+  const blockIdBySession = useMemo(
+    () => new Map(blockOccurrences.map(o => [`__block__${o.key}`, o.blockId])),
+    [blockOccurrences]
+  )
 
   // Prolonge les récurrences infinies si besoin (une fois par chargement de page)
   useEffect(() => {
@@ -213,12 +291,15 @@ export default function CalendarPage() {
   }, [user?.id])
 
   const handleSessionClick = useCallback((session: Session) => {
-    if (groupSessionIds.has(session.id)) {
+    const blockId = blockIdBySession.get(session.id)
+    if (blockId) {
+      router.push(`/admin/location-blocks?edit=${blockId}` as never)
+    } else if (groupSessionIds.has(session.id)) {
       router.push(`/manage-group-sessions/${session.id}` as never)
     } else {
       router.push(`/sessions/${session.id}` as never)
     }
-  }, [router, groupSessionIds])
+  }, [router, groupSessionIds, blockIdBySession])
 
   const handleDaySlotClick = useCallback((hour: number) => {
     const d = new Date(anchor)
@@ -243,9 +324,21 @@ export default function CalendarPage() {
 
   const filteredSessions = useMemo(() => {
     const merged = [...sessions, ...virtualSessions]
-    if (!isAdmin || !visibleCoachIds) return merged
-    return merged.filter(s => s.coachIds?.some(id => visibleCoachIds.has(id)))
-  }, [sessions, virtualSessions, isAdmin, visibleCoachIds])
+    if (!isAdmin || !visibleCoachIds) return [...merged, ...blockSessions]
+    return [...merged.filter(s => s.coachIds?.some(id => visibleCoachIds.has(id))), ...blockSessions]
+  }, [sessions, virtualSessions, blockSessions, isAdmin, visibleCoachIds])
+
+  // Maps étendues aux blocages (couleur sombre, libellé « Bloqué · lieu »)
+  const viewCoachMap = useMemo(() => {
+    if (blockSessions.length === 0) return coachMap
+    const m = new Map(coachMap)
+    m.set(BLOCK_COACH_ID, { id: BLOCK_COACH_ID, firstName: 'Blocage', lastName: '', color: '#1A1A18' } as User)
+    return m
+  }, [coachMap, blockSessions.length])
+  const viewServiceMap = useMemo(() => {
+    if (blockServiceMap.size === 0) return serviceMap
+    return new Map([...serviceMap, ...blockServiceMap])
+  }, [serviceMap, blockServiceMap])
 
   const [slideDir, setSlideDir] = useState<'left' | 'right'>('left')
   const [slideKey, setSlideKey] = useState(0)
@@ -428,8 +521,8 @@ export default function CalendarPage() {
             date={anchor}
             sessions={filteredSessions}
             externalEvents={visibleExternalEvents}
-            coachMap={coachMap}
-            serviceMap={serviceMap}
+            coachMap={viewCoachMap}
+            serviceMap={viewServiceMap}
             onSessionClick={handleSessionClick}
             onSlotClick={handleDaySlotClick}
           />
@@ -437,8 +530,8 @@ export default function CalendarPage() {
           <WeekView
             anchor={anchor}
             sessions={filteredSessions}
-            coachMap={coachMap}
-            serviceMap={serviceMap}
+            coachMap={viewCoachMap}
+            serviceMap={viewServiceMap}
             clientMap={clientMap}
             groupMap={groupMap}
             externalEvents={visibleExternalEvents}
@@ -450,8 +543,8 @@ export default function CalendarPage() {
           <MonthView
             anchor={anchor}
             sessions={filteredSessions}
-            coachMap={coachMap}
-            serviceMap={serviceMap}
+            coachMap={viewCoachMap}
+            serviceMap={viewServiceMap}
             onSessionClick={handleSessionClick}
             onDayClick={handleDayClick}
           />

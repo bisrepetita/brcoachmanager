@@ -2,13 +2,15 @@
 
 import { Suspense, useState, useMemo, useEffect, useCallback } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
-import { format, addMinutes } from 'date-fns'
+import { format, addMinutes, addDays, addMonths } from 'date-fns'
 import { orderBy, Timestamp, writeBatch, doc, collection, serverTimestamp, addDoc, getDocs, query, where } from 'firebase/firestore'
 import { db } from '@/lib/firebase/firestore'
-import { X, Check, Search, RefreshCw, UserPlus, Dumbbell, Users2 } from 'lucide-react'
+import { X, Check, Search, RefreshCw, UserPlus, Dumbbell, Users2, Ban } from 'lucide-react'
 import { TopBar, TopBarSpacer } from '@/components/layout/TopBar'
 import { useCollection } from '@/lib/hooks/useCollection'
 import { useVisibleClients } from '@/lib/hooks/useVisibleClients'
+import { useLocationOccupancy } from '@/lib/hooks/useLocationOccupancy'
+import { canUseLocation, expandLocationBlocks } from '@/lib/utils/location-access'
 import { useAuth } from '@/lib/hooks/useAuth'
 import { createDoc, updateDocById } from '@/lib/services/crud.service'
 import { sendNotification } from '@/lib/services/notification.service'
@@ -19,7 +21,7 @@ import {
 } from '@/lib/services/discount.service'
 import { format as formatDate } from 'date-fns'
 import { fr } from 'date-fns/locale'
-import { GROUP_SESSION_LEVEL_LABELS, type Service, type Location, type User, type Client, type ClientGroup, type ClientPayment, type Discount, type GroupSessionLevel, type PrivateGroup } from '@/types'
+import { GROUP_SESSION_LEVEL_LABELS, type Service, type Location, type LocationBlock, type User, type Client, type ClientGroup, type ClientPayment, type Discount, type GroupSessionLevel, type PrivateGroup } from '@/types'
 import { hasReferralFreeSession, REFERRAL_FREE_LABEL } from '@/lib/utils/referral'
 
 // ─── Styles partagés ─────────────────────────────────────────────────────────
@@ -140,7 +142,7 @@ async function markReferralFreeSessionsUsed(distribution: ClientPayment[]): Prom
 }
 
 const DURATIONS = [30, 45, 50, 60, 75, 90, 120] as const
-type SessionMode = 'standard' | 'training'
+type SessionMode = 'standard' | 'training' | 'block'
 type ClientMode = 'individual' | 'group'
 type RecurrenceVal = 'none' | 'weekly' | 'biweekly' | 'monthly'
 type RecurrenceEndType = 'infinite' | '3months' | '6months' | '1year' | 'count'
@@ -160,8 +162,15 @@ function NewSessionForm() {
     return isNaN(d.getTime()) ? new Date() : d
   }, [dateParam])
 
-  const [sessionMode, setSessionMode] = useState<SessionMode>('standard')
+  // ?mode=block : arrivée depuis la page des blocages (le mode n'est appliqué que pour un admin)
+  const [sessionMode, setSessionMode] = useState<SessionMode>(() => searchParams.get('mode') === 'block' ? 'block' : 'standard')
   const isTraining = sessionMode === 'training'
+  // Blocage de lieu (admin) : rend un ou plusieurs lieux indisponibles, sans séance
+  const isBlock = sessionMode === 'block'
+  const isStandard = sessionMode === 'standard'
+  const [blockLocationIds, setBlockLocationIds] = useState<string[]>([])
+  const [blockEndTime, setBlockEndTime] = useState('')
+  const [blockReason, setBlockReason] = useState('')
   const [isPublic, setIsPublic] = useState(() => searchParams.get('public') === '1')
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
@@ -192,7 +201,6 @@ function NewSessionForm() {
   const [creatingClient, setCreatingClient] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
-  const [locationBookings, setLocationBookings] = useState<Record<string, number>>({})
   const [clientDiscounts, setClientDiscounts] = useState<Record<string, Discount>>({})
   const [promoCodeInput, setPromoCodeInput] = useState('')
   const [appliedPromoCode, setAppliedPromoCode] = useState<Discount | null>(null)
@@ -219,12 +227,7 @@ function NewSessionForm() {
   [allServices, isAdmin, user?.id])
   const locations = useMemo(() =>
     allLocations
-      .filter(l => {
-        if (l.active === false) return false
-        if (!l.assignedCoachIds || l.assignedCoachIds.length === 0) return true
-        if (isAdmin) return true
-        return user?.id ? l.assignedCoachIds.includes(user.id) : false
-      })
+      .filter(l => l.active !== false && canUseLocation(l, user?.id, isAdmin))
       .sort((a, b) => (a.order ?? Infinity) - (b.order ?? Infinity) || a.name.localeCompare(b.name)),
   [allLocations, isAdmin, user?.id])
   const trainingLocations = useMemo(() => locations.filter(l => l.allowCoachTraining), [locations])
@@ -234,46 +237,37 @@ function NewSessionForm() {
     if (user?.id) setCoachIds([user.id])
   }, [user?.id])
 
-  // Vérifie la disponibilité des lieux pour le créneau sélectionné
   useEffect(() => {
-    if (!date || !startTime) { setLocationBookings({}); return }
+    if (!authLoading && isBlock && !isAdmin) setSessionMode('standard')
+  }, [authLoading, isBlock, isAdmin])
+
+  // Fin du blocage par défaut : début + 1h
+  useEffect(() => {
+    if (!isBlock || blockEndTime || !startTime) return
+    const [hh, mm] = startTime.split(':').map(Number)
+    setBlockEndTime(`${String(Math.min(23, (hh ?? 0) + 1)).padStart(2, '0')}:${String(mm ?? 0).padStart(2, '0')}`)
+  }, [isBlock, blockEndTime, startTime])
+
+  // Disponibilité des lieux pour le créneau sélectionné : séances (via /api/location-occupancy,
+  // un coach ne pouvant pas lire les séances des autres) et blocages posés par l'admin.
+  const slotRange = useMemo(() => {
+    if (!date || !startTime) return null
     const [yr, mo, dy] = date.split('-').map(Number)
     const [hh, mm] = startTime.split(':').map(Number)
-    const slotStart = new Date(yr!, mo! - 1, dy!, hh, mm, 0).getTime()
-    const slotEnd = slotStart + duration * 60000
-    // Fenêtre : on remonte 12h pour capter les séances qui ont démarré la veille et
-    // se terminent pendant le créneau. La borne haute exclut les séances qui commencent
-    // exactement à slotEnd (startAt < slotEnd), ce qui est voulu.
-    const windowStart = new Date(slotStart - 12 * 60 * 60 * 1000)
-    const windowEnd = new Date(slotEnd)
-
-    Promise.all([
-      getDocs(query(
-        collection(db, 'sessions'),
-        where('startAt', '>=', Timestamp.fromDate(windowStart)),
-        where('startAt', '<', Timestamp.fromDate(windowEnd)),
-      )),
-      getDocs(query(
-        collection(db, 'groupSessions'),
-        where('startAt', '>=', Timestamp.fromDate(windowStart)),
-        where('startAt', '<', Timestamp.fromDate(windowEnd)),
-      )),
-    ]).then(([sessionsSnap, groupSessionsSnap]) => {
-      const bookings: Record<string, number> = {}
-      for (const d of [...sessionsSnap.docs, ...groupSessionsSnap.docs]) {
-        const s = d.data()
-        if (s.status === 'cancelled') continue
-        const sStart = (s.startAt as Timestamp).toDate().getTime()
-        const sEnd = (s.endAt as Timestamp).toDate().getTime()
-        // Chevauchement strict : sEnd == slotStart (séance adjacente) n'est PAS un conflit
-        if (sStart < slotEnd && sEnd > slotStart) {
-          const lid = s.locationId as string
-          if (lid) bookings[lid] = (bookings[lid] ?? 0) + 1
-        }
-      }
-      setLocationBookings(bookings)
-    }).catch(err => console.error('[location-check]', err))
+    const slotStart = new Date(yr!, mo! - 1, dy!, hh, mm, 0)
+    if (isNaN(slotStart.getTime())) return null
+    return { start: slotStart, end: new Date(slotStart.getTime() + duration * 60000) }
   }, [date, startTime, duration])
+  const { busy: slotBusy } = useLocationOccupancy(slotRange?.start ?? null, slotRange?.end ?? null, !!user)
+  const { data: locationBlocks } = useCollection<LocationBlock>('locationBlocks', [orderBy('date')])
+  const locationBookings = useMemo(() => {
+    const bookings: Record<string, number> = {}
+    for (const b of slotBusy) bookings[b.locationId] = (bookings[b.locationId] ?? 0) + 1
+    return bookings
+  }, [slotBusy])
+  const blockedLocationIds = useMemo(() => new Set(
+    slotRange ? expandLocationBlocks(locationBlocks, slotRange.start, slotRange.end).map(o => o.locationId) : []
+  ), [locationBlocks, slotRange])
 
   const selectedService = useMemo(() => services.find(s => s.id === serviceId), [services, serviceId])
 
@@ -323,12 +317,17 @@ function NewSessionForm() {
     }
   }
 
-  const canSubmit = isTraining
+  // Le lieu choisi a pu devenir bloqué après un changement d'horaire
+  const selectedLocationBlocked = !isAdmin && !!locationId && blockedLocationIds.has(locationId)
+
+  const canSubmit = isBlock
+    ? !!(blockLocationIds.length > 0 && date && startTime && blockEndTime && blockEndTime !== startTime)
+    : !selectedLocationBlocked && (isTraining
     ? !!(locationId && coachIds.length > 0 && date && startTime)
     : isPublic
       ? !!(serviceId && title.trim() && locationId && coachIds.length > 0 && date && startTime && maxParticipants > 0)
       : !!(serviceId && locationId && coachIds.length > 0 && date && startTime &&
-          (clientMode === 'group' ? selectedGroupId : selectedClientIds.length > 0))
+          (clientMode === 'group' ? selectedGroupId : selectedClientIds.length > 0)))
 
   // Séance publique : titre/prix hérités du service choisi (modifiables ensuite) — pour une séance
   // de groupe privé, le prix est la participation du groupe, pas le tarif du service.
@@ -382,7 +381,7 @@ function NewSessionForm() {
 
   const handleSubmit = useCallback(async () => {
     if (!canSubmit) return
-    if (!isTraining && !selectedService) return
+    if (isStandard && !selectedService) return
     setSaving(true)
     setError('')
     try {
@@ -390,6 +389,32 @@ function NewSessionForm() {
       const [hh, mm] = startTime.split(':').map(Number)
       const startDate = new Date(yr!, mo! - 1, dy!, hh, mm, 0)
       const endDate = addMinutes(startDate, duration)
+
+      // ── Blocage de lieu (admin) ──────────────────────────────────────────────
+      if (isBlock) {
+        // Fin de récurrence ramenée à une date (les occurrences sont calculées à l'affichage)
+        const intervalWeeks = recurrence === 'biweekly' ? 2 : 1
+        let untilDate: string | null = null
+        if (recurrence !== 'none' && recurrenceEndType !== 'infinite') {
+          const until = recurrenceEndType === 'count'
+            ? addDays(startDate, (recurrenceCount - 1) * 7 * intervalWeeks)
+            : addDays(addMonths(startDate, recurrenceEndType === '3months' ? 3 : recurrenceEndType === '6months' ? 6 : 12), -1)
+          untilDate = format(until, 'yyyy-MM-dd')
+        }
+        await createDoc('locationBlocks', {
+          locationIds: blockLocationIds,
+          recurrence: recurrence === 'none' ? 'none' : 'weekly',
+          date,
+          startTime,
+          endTime: blockEndTime,
+          reason: blockReason.trim(),
+          ...(recurrence === 'none' ? {} : { daysOfWeek: [startDate.getDay()], intervalWeeks, untilDate }),
+        })
+        const names = blockLocationIds.map(id => allLocations.find(l => l.id === id)?.name).filter(Boolean).join(', ')
+        logActivity({ userId: user!.id, userFirstName: user!.firstName, userLastName: user!.lastName, action: 'location_blocked', description: `Blocage · ${names} · ${formatDate(startDate, 'd MMM yyyy', { locale: fr })} ${startTime}–${blockEndTime}${recurrence !== 'none' ? ' (récurrent)' : ''}` })
+        router.replace('/calendar' as never)
+        return
+      }
 
       // ── Mode entraînement coach ──────────────────────────────────────────────
       if (isTraining) {
@@ -705,7 +730,7 @@ function NewSessionForm() {
       setError(`Erreur lors de la création. Réessaie.${code ? ` (${code})` : ''}`)
       setSaving(false)
     }
-  }, [canSubmit, isTraining, isPublic, selectedPrivateGroup, sponsorAmount, title, description, maxParticipants, price, selectedService, date, startTime, duration, selectedClientIds, selectedGroupId, clientMode, groups, coachIds, locationId, serviceId, isIndependent, recurrence, recurrenceEndType, recurrenceCount, router, user, finalClientIds, clientDiscounts, appliedPromoCode, clients])
+  }, [canSubmit, isTraining, isBlock, isStandard, blockLocationIds, blockEndTime, blockReason, allLocations, isPublic, selectedPrivateGroup, sponsorAmount, title, description, maxParticipants, price, selectedService, date, startTime, duration, selectedClientIds, selectedGroupId, clientMode, groups, coachIds, locationId, serviceId, isIndependent, recurrence, recurrenceEndType, recurrenceCount, router, user, finalClientIds, clientDiscounts, appliedPromoCode, clients])
 
   const visibleCoaches = isAdmin ? coaches : coaches.filter(c => c.id === user?.id)
 
@@ -733,10 +758,17 @@ function NewSessionForm() {
 
         {/* Mode séance */}
         <div style={{ display: 'flex', gap: 8 }}>
-          {([['standard', 'Séance', Users2], ['training', 'Entraînement', Dumbbell]] as [SessionMode, string, typeof Dumbbell][]).map(([mode, label, Icon]) => (
+          {([
+            ['standard', 'Séance', Users2], ['training', 'Entraînement', Dumbbell],
+            ...(isAdmin ? [['block', 'Blocage', Ban]] : []),
+          ] as [SessionMode, string, typeof Dumbbell][]).map(([mode, label, Icon]) => (
             <button
               key={mode}
-              onClick={() => { setSessionMode(mode); setLocationId(''); if (mode === 'training') setIsPublic(false) }}
+              onClick={() => {
+                setSessionMode(mode); setLocationId('')
+                if (mode !== 'standard') setIsPublic(false)
+                if (mode === 'block' && recurrence === 'monthly') setRecurrence('none')
+              }}
               style={{
                 flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6,
                 padding: '9px 0', borderRadius: 8, border: 'none', cursor: 'pointer',
@@ -753,7 +785,7 @@ function NewSessionForm() {
         </div>
 
         {/* Séance publique (collective) — mode standard uniquement */}
-        {!isTraining && (
+        {isStandard && (
           <div style={{ background: '#fff', borderRadius: 10, padding: '10px 14px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <div>
               <p style={{ fontSize: 14, color: '#1A1A18', fontWeight: 500, margin: 0 }}>Séance publique (collective)</p>
@@ -764,7 +796,7 @@ function NewSessionForm() {
         )}
 
         {/* Visibilité — séance collective : tout le monde, ou uniquement les membres d'un groupe privé */}
-        {!isTraining && isPublic && privateGroups.length > 0 && (
+        {isStandard && isPublic && privateGroups.length > 0 && (
           <Section title="Visible par">
             <SelectItem
               label="Tout le monde"
@@ -792,19 +824,25 @@ function NewSessionForm() {
           <Row label="Début">
             <input type="time" value={startTime} onChange={e => setStartTime(e.target.value)} style={{ ...inputStyle, width: 'auto' }} />
           </Row>
-          <Row label="Durée">
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-              {DURATIONS.map(d => (
-                <button key={d} onClick={() => setDuration(d)} style={{ padding: '4px 10px', borderRadius: 6, border: 'none', cursor: 'pointer', fontSize: 13, backgroundColor: duration === d ? '#1A1A18' : '#F0EDE8', color: duration === d ? '#fff' : '#1A1A18' }}>
-                  {d} min
-                </button>
-              ))}
-            </div>
-          </Row>
+          {isBlock ? (
+            <Row label="Fin">
+              <input type="time" value={blockEndTime} onChange={e => setBlockEndTime(e.target.value)} style={{ ...inputStyle, width: 'auto' }} />
+            </Row>
+          ) : (
+            <Row label="Durée">
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                {DURATIONS.map(d => (
+                  <button key={d} onClick={() => setDuration(d)} style={{ padding: '4px 10px', borderRadius: 6, border: 'none', cursor: 'pointer', fontSize: 13, backgroundColor: duration === d ? '#1A1A18' : '#F0EDE8', color: duration === d ? '#fff' : '#1A1A18' }}>
+                    {d} min
+                  </button>
+                ))}
+              </div>
+            </Row>
+          )}
         </Section>
 
         {/* Service — mode standard uniquement (public ou non) */}
-        {!isTraining && (
+        {isStandard && (
           <Section title="Service">
             {services.length === 0 && <p style={{ fontSize: 13, color: '#A09890', textAlign: 'center', padding: '8px 0' }}>Aucun service actif</p>}
             {services.map(s => (
@@ -820,7 +858,7 @@ function NewSessionForm() {
         )}
 
         {/* Informations — mode public uniquement : titre/description hérités du service, modifiables */}
-        {!isTraining && isPublic && (
+        {isStandard && isPublic && (
           <Section title="Informations">
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <input
@@ -840,8 +878,19 @@ function NewSessionForm() {
         )}
 
         {/* Lieu */}
-        <Section title="Lieu">
-          {isTraining ? (
+        <Section title={isBlock ? 'Lieu(x) à bloquer' : 'Lieu'}>
+          {isBlock ? (
+            locations.map(l => (
+              <SelectItem
+                key={l.id}
+                label={l.name}
+                sub={l.address}
+                multi
+                selected={blockLocationIds.includes(l.id)}
+                onSelect={() => setBlockLocationIds(prev => prev.includes(l.id) ? prev.filter(id => id !== l.id) : [...prev, l.id])}
+              />
+            ))
+          ) : isTraining ? (
             trainingLocations.length === 0 ? (
               <p style={{ fontSize: 13, color: '#A09890', textAlign: 'center', padding: '8px 0' }}>
                 Aucun lieu autorisé pour l&apos;entraînement — configure-les dans Admin → Lieux
@@ -850,11 +899,13 @@ function NewSessionForm() {
               trainingLocations.map(l => {
                 const booked = locationBookings[l.id] ?? 0
                 const maxSim = l.maxSimultaneous ?? 1
-                const full = l.allowMultipleBookings && maxSim === 0 ? false : booked >= (l.allowMultipleBookings ? maxSim : 1)
+                const complete = l.allowMultipleBookings && maxSim === 0 ? false : booked >= (l.allowMultipleBookings ? maxSim : 1)
                 const maxSim2 = l.allowMultipleBookings ? (l.maxSimultaneous ?? 1) : 1
-                const sub = l.address
-                  ? full ? `${l.address} · Complet (${booked}/${maxSim2})` : l.address
-                  : full ? `Complet (${booked}/${maxSim2})` : undefined
+                // Lieu bloqué par l'admin : indisponible pour les coachs, l'admin peut passer outre
+                const blocked = blockedLocationIds.has(l.id)
+                const full = complete || (blocked && !isAdmin)
+                const status = blocked ? 'Bloqué' : complete ? `Complet (${booked}/${maxSim2})` : null
+                const sub = [l.address, status].filter(Boolean).join(' · ') || undefined
                 return (
                   <div key={l.id} style={{ opacity: full ? 0.45 : 1 }}>
                     <SelectItem label={l.name} sub={sub} selected={locationId === l.id} onSelect={() => !full && setLocationId(l.id)} />
@@ -868,11 +919,13 @@ function NewSessionForm() {
               {locations.map(l => {
                 const booked = locationBookings[l.id] ?? 0
                 const maxSim = l.maxSimultaneous ?? 1
-                const full = l.allowMultipleBookings && maxSim === 0 ? false : booked >= (l.allowMultipleBookings ? maxSim : 1)
+                const complete = l.allowMultipleBookings && maxSim === 0 ? false : booked >= (l.allowMultipleBookings ? maxSim : 1)
                 const maxSim2 = l.allowMultipleBookings ? (l.maxSimultaneous ?? 1) : 1
-                const sub = l.address
-                  ? full ? `${l.address} · Complet (${booked}/${maxSim2})` : l.address
-                  : full ? `Complet (${booked}/${maxSim2})` : undefined
+                // Lieu bloqué par l'admin : indisponible pour les coachs, l'admin peut passer outre
+                const blocked = blockedLocationIds.has(l.id)
+                const full = complete || (blocked && !isAdmin)
+                const status = blocked ? 'Bloqué' : complete ? `Complet (${booked}/${maxSim2})` : null
+                const sub = [l.address, status].filter(Boolean).join(' · ') || undefined
                 return (
                   <div key={l.id} style={{ opacity: full ? 0.45 : 1 }}>
                     <SelectItem label={l.name} sub={sub} selected={locationId === l.id} onSelect={() => !full && setLocationId(l.id)} />
@@ -883,8 +936,23 @@ function NewSessionForm() {
           )}
         </Section>
 
+        {/* Motif — blocage uniquement */}
+        {isBlock && (
+          <Section title="Motif">
+            <input
+              style={inputStyle}
+              placeholder="Travaux, événement, entretien… (optionnel)"
+              value={blockReason}
+              onChange={(e) => setBlockReason(e.target.value)}
+            />
+            <p style={{ fontSize: 12, color: '#7A7570', margin: '8px 0 0' }}>
+              Les coachs voient seulement le lieu occupé, comme une séance d&apos;un autre coach.
+            </p>
+          </Section>
+        )}
+
         {/* Places & prix — mode public uniquement */}
-        {!isTraining && isPublic && (
+        {isStandard && isPublic && (
           <Section title="Places & prix">
             <Row label="Nombre max de places">
               <input
@@ -913,7 +981,7 @@ function NewSessionForm() {
         )}
 
         {/* Niveau — mode public uniquement, optionnel */}
-        {!isTraining && isPublic && (
+        {isStandard && isPublic && (
           <Section title="Niveau">
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               {(Object.entries(GROUP_SESSION_LEVEL_LABELS) as [GroupSessionLevel, string][]).map(([val, label]) => (
@@ -930,7 +998,7 @@ function NewSessionForm() {
         )}
 
         {/* Clients — mode standard non-public uniquement */}
-        {isTraining || isPublic ? null : <Section title="Clients">
+        {!isStandard || isPublic ? null : <Section title="Clients">
           <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
             {(['individual', 'group'] as ClientMode[]).map(m => (
               <button key={m} onClick={() => setClientMode(m)} style={{ flex: 1, padding: '6px 0', borderRadius: 6, border: 'none', cursor: 'pointer', fontSize: 13, backgroundColor: clientMode === m ? '#1A1A18' : '#F0EDE8', color: clientMode === m ? '#fff' : '#1A1A18' }}>
@@ -990,7 +1058,7 @@ function NewSessionForm() {
         </Section>}
 
         {/* Remise — mode standard uniquement, quand service + client(s) sélectionnés */}
-        {!isTraining && !isPublic && serviceId && finalClientIds.length > 0 && (
+        {isStandard && !isPublic && serviceId && finalClientIds.length > 0 && (
           <Section title="Remise">
             {finalClientIds.some(id => hasReferralFreeSession(clients.find(c => c.id === id))) && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 2, marginBottom: 8 }}>
@@ -1056,7 +1124,7 @@ function NewSessionForm() {
         )}
 
         {/* Coachs */}
-        <Section title={isAdmin ? 'Coach(s)' : 'Coach'}>
+        {!isBlock && <Section title={isAdmin ? 'Coach(s)' : 'Coach'}>
           {visibleCoaches.map(c => (
             <SelectItem
               key={c.id}
@@ -1069,10 +1137,10 @@ function NewSessionForm() {
               }}
             />
           ))}
-        </Section>
+        </Section>}
 
         {/* Mode indépendant — standard non-public uniquement */}
-        {!isTraining && !isPublic && <Section title="Mode">
+        {isStandard && !isPublic && <Section title="Mode">
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '2px 0' }}>
             <div>
               <p style={{ fontSize: 14, color: '#1A1A18', fontWeight: 500, margin: 0 }}>Mode indépendant</p>
@@ -1085,7 +1153,9 @@ function NewSessionForm() {
         {/* Récurrence — standard uniquement */}
         {!isTraining && <Section title="Récurrence">
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            {([['none', 'Aucune'], ['weekly', 'Hebdo'], ['biweekly', 'Bi-hebdo'], ['monthly', 'Mensuel']] as [RecurrenceVal, string][]).map(([val, label]) => (
+            {([['none', 'Aucune'], ['weekly', 'Hebdo'], ['biweekly', 'Bi-hebdo'], ['monthly', 'Mensuel']] as [RecurrenceVal, string][])
+              .filter(([val]) => !(isBlock && val === 'monthly'))
+              .map(([val, label]) => (
               <button key={val} onClick={() => setRecurrence(val)} style={{ padding: '6px 14px', borderRadius: 6, border: 'none', cursor: 'pointer', fontSize: 13, backgroundColor: recurrence === val ? '#1A1A18' : '#F0EDE8', color: recurrence === val ? '#fff' : '#1A1A18' }}>
                 {label}
               </button>
@@ -1120,9 +1190,13 @@ function NewSessionForm() {
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '6px 10px', background: '#F0EDE8', borderRadius: 8 }}>
                 <RefreshCw size={12} color="#7A7570" />
                 <p style={{ fontSize: 12, color: '#7A7570', margin: 0 }}>
-                  {recurrenceEndType === 'infinite'
-                    ? <>3 mois générées d&apos;avance, <strong style={{ color: '#1A1A18' }}>prolongées automatiquement</strong></>
-                    : <><strong style={{ color: '#1A1A18' }}>{occurrencePreview} séances</strong> seront créées</>
+                  {isBlock
+                    ? recurrenceEndType === 'infinite'
+                      ? <>Lieu bloqué <strong style={{ color: '#1A1A18' }}>sans date de fin</strong></>
+                      : <><strong style={{ color: '#1A1A18' }}>{occurrencePreview} créneaux</strong> bloqués</>
+                    : recurrenceEndType === 'infinite'
+                      ? <>3 mois générées d&apos;avance, <strong style={{ color: '#1A1A18' }}>prolongées automatiquement</strong></>
+                      : <><strong style={{ color: '#1A1A18' }}>{occurrencePreview} séances</strong> seront créées</>
                   }
                 </p>
               </div>
@@ -1142,6 +1216,8 @@ function NewSessionForm() {
         >
           {saving
             ? 'Création en cours…'
+            : isBlock
+              ? 'Bloquer le lieu'
             : isTraining
               ? 'Réserver l\'entraînement'
               : recurrence !== 'none' && recurrenceEndType === 'infinite'

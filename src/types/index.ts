@@ -98,6 +98,27 @@ export interface Location {
   updatedAt: Timestamp
 }
 
+// ─── Blocage de lieu ──────────────────────────────────────────────────────────
+
+// Créneau où un ou plusieurs lieux sont indisponibles, sans séance (posé par l'admin depuis
+// « Nouvelle séance » → Blocage). Une seule fois (`date`) ou toutes les `intervalWeeks` semaines sur
+// `daysOfWeek` à partir de `date`, jusqu'à `untilDate` incluse (absente = sans fin). Heures locales
+// (Europe/Zurich), développées à l'affichage — pas de documents générés par occurrence.
+export interface LocationBlock {
+  id: string
+  locationIds: string[]
+  recurrence: 'none' | 'weekly'
+  date: string // YYYY-MM-DD (jour du blocage, ou début de la récurrence)
+  daysOfWeek?: number[] // 0 = dimanche … 6 = samedi (récurrence hebdomadaire)
+  intervalWeeks?: number // 1 (défaut) = chaque semaine, 2 = toutes les deux semaines
+  untilDate?: string | null // YYYY-MM-DD
+  startTime: string // HH:mm
+  endTime: string // HH:mm
+  reason?: string
+  createdAt: Timestamp
+  updatedAt: Timestamp
+}
+
 // ─── Service ──────────────────────────────────────────────────────────────────
 
 export type PricingMode = 'per_person' | 'split_between_group'

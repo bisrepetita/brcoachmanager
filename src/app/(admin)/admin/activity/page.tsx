@@ -48,6 +48,7 @@ const ACTION_LABELS: Record<ActivityAction, string> = {
   private_group_joined: 'Groupe privé rejoint',
   group_session_sponsor_payment: 'Paiement société (séance privée)',
   referral_rewarded: 'Parrainage récompensé',
+  location_blocked: 'Lieu bloqué',
 }
 
 const ACTION_COLORS: Record<ActivityAction, string> = {
@@ -74,6 +75,7 @@ const ACTION_COLORS: Record<ActivityAction, string> = {
   private_group_joined: '#0EA5E9',
   group_session_sponsor_payment: '#2D7A4F',
   referral_rewarded: '#C8A96E',
+  location_blocked: '#C0392B',
 }
 
 const PAGE_SIZE = 30

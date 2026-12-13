@@ -93,6 +93,13 @@ service cloud.firestore {
       allow create, update, delete: if isAdmin();
     }
 
+    // ─── locationBlocks (créneaux où un lieu est indisponible, posés par l'admin) ─
+
+    match /locationBlocks/{blockId} {
+      allow read: if isCoach();
+      allow create, update, delete: if isAdmin();
+    }
+
     // ─── buildings (regroupe des Lieux au même endroit géographique) ────────
 
     match /buildings/{buildingId} {

@@ -25,6 +25,7 @@ export type ActivityAction =
   | 'private_group_joined'
   | 'group_session_sponsor_payment'
   | 'referral_rewarded'
+  | 'location_blocked'
 
 export async function logActivity(params: {
   userId: string

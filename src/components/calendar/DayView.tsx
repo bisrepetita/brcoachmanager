@@ -4,6 +4,7 @@ import { useMemo, useEffect, useState, useRef } from 'react'
 import { isSameDay } from 'date-fns'
 import { SessionBlock } from './SessionBlock'
 import { layoutSessions } from './layoutSessions'
+import { externalEventStyle } from './externalEventStyle'
 import type { Session, User, Service } from '@/types'
 
 const START_HOUR = 6
@@ -16,7 +17,9 @@ function toTopPx(date: Date): number {
   return (date.getHours() * 60 + date.getMinutes() - START_HOUR * 60) * (HOUR_PX / 60)
 }
 
-interface ExternalEvent { uid: string; title: string; start: string; end: string }
+// tone : 'google' (agenda Google, défaut) ou 'busy' (lieu occupé par une séance d'un autre coach
+// ou bloqué par l'admin — affiché sans détail)
+interface ExternalEvent { uid: string; title: string; start: string; end: string; tone?: 'google' | 'busy' }
 
 interface Props {
   date: Date
@@ -125,8 +128,8 @@ export function DayView({ date, sessions, coachMap, serviceMap, externalEvents =
             const top = toTopPx(s), height = Math.max(24, (en.getTime() - s.getTime()) / 60000 * (HOUR_PX / 60))
             return (
               <div key={e.uid} className="absolute z-5 pointer-events-none" style={{ top, height, right: 2, left: 2 }}>
-                <div style={{ position: 'absolute', inset: 0, borderRadius: 6, background: 'rgba(66,133,244,0.10)', borderLeft: '3px solid #4285F4', padding: '2px 6px', overflow: 'hidden' }}>
-                  <p style={{ fontSize: 11, color: '#4285F4', fontWeight: 600, margin: 0, lineHeight: 1.3 }}>{e.title}</p>
+                <div style={{ position: 'absolute', inset: 0, borderRadius: 6, ...externalEventStyle(e.tone).box, padding: '2px 6px', overflow: 'hidden' }}>
+                  <p style={{ fontSize: 11, color: externalEventStyle(e.tone).text, fontWeight: 600, margin: 0, lineHeight: 1.3 }}>{e.title}</p>
                 </div>
               </div>
             )
